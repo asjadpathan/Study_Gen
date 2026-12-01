@@ -12,7 +12,7 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${DB_USERNAME:-user} -d ${DB_NAME:-studygen}"]
+      test: [ "CMD-SHELL", "pg_isready -U ${DB_USERNAME:-user} -d ${DB_NAME:-studygen}" ]
       interval: 5s
       timeout: 5s
       retries: 5

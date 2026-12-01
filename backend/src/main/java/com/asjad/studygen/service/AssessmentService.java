@@ -9,22 +9,15 @@ import com.asjad.studygen.entity.*;
 import com.asjad.studygen.entity.Module;
 import com.asjad.studygen.repository.*;
 import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.ai.chat.client.ChatClient;
-import org.springframework.beans.factory.annotation.Value;
-import org.springframework.http.MediaType;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
-import org.springframework.web.client.RestClient;
 
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
-import java.util.Map;
 import java.util.stream.Collectors;
 
 @Service
@@ -35,48 +28,18 @@ public class AssessmentService {
     private final AssessmentRepository assessmentRepository;
     private final ModuleRepository moduleRepository;
     private final UserAssessmentAttemptRepository attemptRepository;
-    private final ChatClient.Builder chatClientBuilder;
+    private final GeminiClientService geminiClientService;
     private final PromptRegistry promptRegistry;
     private final TeachingContentService teachingContentService;
 
-    @Value("${gemini.api.key:}")
-    private String geminiApiKey;
-
-    @Value("${gemini.model:gemini-3.7-flash}")
-    private String geminiModel;
-
-    private ChatClient chatClient;
     private final ObjectMapper objectMapper = new ObjectMapper();
-    private RestClient restClient;
-
-    @PostConstruct
-    void init() {
-        try {
-            this.chatClient = chatClientBuilder.build();
-        } catch (Exception e) {
-            log.info("ChatClient builder init deferred: {}", e.getMessage());
-        }
-    }
 
     @Transactional
     public AssessmentResponse generateDiagnosticQuiz(User user, DiagnosticQuizRequest request) {
         String topic = request.topic() != null ? request.topic() : "Computer Science Fundamentals";
         String prompt = promptRegistry.assessmentDiagnosticQuiz(topic, request.claimedPrerequisites());
 
-        AiQuizSuggestion suggestion = callGeminiForQuiz(prompt);
-        if (suggestion == null && this.chatClient != null) {
-            try {
-                suggestion = chatClient.prompt()
-                        .user(prompt)
-                        .call()
-                        .entity(AiQuizSuggestion.class);
-            } catch (Exception e) {
-                log.warn("ChatClient diagnostic quiz failed: {}", e.getMessage());
-            }
-        }
-        if (suggestion == null) {
-            suggestion = buildDynamicTopicDiagnosticQuiz(topic);
-        }
+        AiQuizSuggestion suggestion = geminiClientService.generateEntity(prompt, AiQuizSuggestion.class);
 
         Assessment assessment = new Assessment();
         assessment.setTitle("Diagnostic: " + topic);
@@ -115,7 +78,9 @@ public class AssessmentService {
             return mapToResponse(assessmentRepository.save(existing));
         }
 
-        AiQuizSuggestion suggestion = generateQuizForModule(module);
+        String prompt = promptRegistry.assessmentModuleQuiz(module.getTitle(), module.getDescription());
+
+        AiQuizSuggestion suggestion = geminiClientService.generateEntity(prompt, AiQuizSuggestion.class);
 
         Assessment assessment = new Assessment();
         assessment.setModule(module);
@@ -277,14 +242,7 @@ public class AssessmentService {
 
         String prompt = buildModuleQuizPrompt(module.getTitle(), module.getDescription(), roadmapTopic, conceptsSummary.toString());
 
-        // 1. Direct Google Gemini API call
-        AiQuizSuggestion suggestion = callGeminiForQuiz(prompt);
-        if (suggestion != null && suggestion.questions() != null && suggestion.questions().size() >= 3) {
-            return suggestion;
-        }
-
-        // 2. Intelligent, authentic topic-specific question bank based on module content
-        return generateTopicSpecificFallbackQuiz(module, subParts);
+        return geminiClientService.generateEntity(prompt, AiQuizSuggestion.class);
     }
 
     private String buildModuleQuizPrompt(String moduleTitle, String moduleDescription, String roadmapTopic, String conceptsSummary) {
@@ -328,154 +286,6 @@ public class AssessmentService {
                   ]
                 }
                 """.formatted(moduleTitle, roadmapTopic, moduleDescription, conceptsSummary, moduleTitle);
-    }
-
-    private String resolveApiKey() {
-        if (this.geminiApiKey != null && !this.geminiApiKey.isBlank() && !this.geminiApiKey.startsWith("${")) {
-            return this.geminiApiKey.trim();
-        }
-        String sysProp = System.getProperty("GOOGLE_GENAI_API_KEY");
-        if (sysProp != null && !sysProp.isBlank()) {
-            return sysProp.trim();
-        }
-        String envVal = System.getenv("GOOGLE_GENAI_API_KEY");
-        if (envVal != null && !envVal.isBlank()) {
-            return envVal.trim();
-        }
-        String geminiEnv = System.getenv("GEMINI_API_KEY");
-        if (geminiEnv != null && !geminiEnv.isBlank()) {
-            return geminiEnv.trim();
-        }
-        for (String path : List.of(".env", "backend/.env", "../.env")) {
-            try {
-                java.io.File f = new java.io.File(path);
-                if (f.exists() && f.isFile()) {
-                    for (String line : java.nio.file.Files.readAllLines(f.toPath())) {
-                        line = line.trim();
-                        if (line.startsWith("GOOGLE_GENAI_API_KEY=")) {
-                            String key = line.substring("GOOGLE_GENAI_API_KEY=".length()).trim();
-                            if (!key.isBlank()) return key;
-                        }
-                    }
-                }
-            } catch (Exception ignored) {}
-        }
-        return null;
-    }
-
-    private AiQuizSuggestion callGeminiForQuiz(String promptText) {
-        String apiKey = resolveApiKey();
-        if (apiKey == null || apiKey.isBlank()) {
-            return null;
-        }
-
-        List<String> modelsToTry = List.of(
-                (this.geminiModel != null && !this.geminiModel.isBlank() && !this.geminiModel.startsWith("${")) ? this.geminiModel : "gemini-3.7-flash",
-                "gemini-3.7-flash",
-                "gemini-3.8-flash",
-                "gemini-flash-latest"
-        );
-
-        for (String model : modelsToTry) {
-            try {
-                String url = "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent?key=" + apiKey;
-
-                Map<String, Object> generationConfig = new java.util.HashMap<>();
-                generationConfig.put("maxOutputTokens", 8192);
-                generationConfig.put("temperature", 0.25);
-                generationConfig.put("thinkingConfig", Map.of("thinkingBudget", 0));
-
-                Map<String, Object> body = Map.of(
-                        "contents", List.of(
-                                Map.of("parts", List.of(Map.of("text", promptText)))
-                        ),
-                        "generationConfig", generationConfig
-                );
-
-                if (this.restClient == null) {
-                    this.restClient = RestClient.builder().build();
-                }
-
-                String responseJson = this.restClient.post()
-                        .uri(url)
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .body(body)
-                        .retrieve()
-                        .body(String.class);
-
-                if (responseJson != null) {
-                    JsonNode root = objectMapper.readTree(responseJson);
-                    JsonNode candidates = root.path("candidates");
-                    if (candidates.isArray() && !candidates.isEmpty()) {
-                        JsonNode parts = candidates.get(0).path("content").path("parts");
-                        if (parts.isArray() && !parts.isEmpty()) {
-                            String text = parts.get(0).path("text").asText();
-                            if (text != null && !text.isBlank()) {
-                                AiQuizSuggestion suggestion = parseQuizJson(text);
-                                if (suggestion != null && suggestion.questions() != null && !suggestion.questions().isEmpty()) {
-                                    return suggestion;
-                                }
-                            }
-                        }
-                    }
-                }
-            } catch (Exception e) {
-                log.warn("Gemini quiz call with model {} failed: {}", model, e.getMessage());
-            }
-        }
-        return null;
-    }
-
-    private AiQuizSuggestion parseQuizJson(String rawText) {
-        if (rawText == null || rawText.isBlank()) return null;
-
-        String clean = rawText.trim();
-        if (clean.startsWith("```json")) {
-            clean = clean.substring(7);
-        } else if (clean.startsWith("```")) {
-            clean = clean.substring(3);
-        }
-        if (clean.endsWith("```")) {
-            clean = clean.substring(0, clean.length() - 3);
-        }
-        clean = clean.trim();
-
-        try {
-            JsonNode root = objectMapper.readTree(clean);
-            JsonNode questionsNode = root.has("questions") ? root.path("questions") : root;
-            if (questionsNode.isArray() && !questionsNode.isEmpty()) {
-                List<AiQuizQuestion> questions = new ArrayList<>();
-                for (JsonNode qNode : questionsNode) {
-                    String qText = qNode.path("questionText").asText();
-                    if (qText == null || qText.isBlank()) {
-                        qText = qNode.path("question").asText();
-                    }
-                    List<String> options = new ArrayList<>();
-                    JsonNode optsNode = qNode.path("options");
-                    if (optsNode.isArray()) {
-                        for (JsonNode opt : optsNode) {
-                            options.add(opt.asText());
-                        }
-                    }
-                    int correctIdx = qNode.path("correctAnswerIndex").asInt(0);
-                    if (correctIdx < 0 || correctIdx >= options.size()) {
-                        correctIdx = 0;
-                    }
-                    String explanation = qNode.path("explanation").asText("Detailed concept explanation.");
-
-                    if (qText != null && !qText.isBlank() && options.size() >= 2) {
-                        questions.add(new AiQuizQuestion(qText, options, correctIdx, explanation));
-                    }
-                }
-                if (!questions.isEmpty()) {
-                    String title = root.path("title").asText("Learning Assessment");
-                    return new AiQuizSuggestion(title, questions);
-                }
-            }
-        } catch (Exception e) {
-            log.warn("Failed to parse AI quiz JSON: {}. Text was: {}", e.getMessage(), clean);
-        }
-        return null;
     }
 
     /**
