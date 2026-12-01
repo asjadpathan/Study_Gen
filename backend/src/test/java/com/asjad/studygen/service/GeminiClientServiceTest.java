@@ -2,6 +2,7 @@ package com.asjad.studygen.service;
 
 import com.asjad.studygen.exception.AiServiceUnavailableException;
 import com.asjad.studygen.exception.GlobalExceptionHandler;
+import org.hamcrest.Matchers;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
@@ -17,8 +18,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.springframework.test.web.client.ExpectedCount.once;
 import static org.springframework.test.web.client.ExpectedCount.times;
+import static org.springframework.test.web.client.match.MockRestRequestMatchers.content;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.method;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo;
+import static org.springframework.test.web.client.response.MockRestResponseCreators.withBadRequest;
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withStatus;
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess;
 
@@ -133,6 +136,74 @@ class GeminiClientServiceTest {
     }
 
     @Test
+    void doesNotRetryOtherModelsOn400BadRequest() {
+        RestClient.Builder builder = RestClient.builder();
+        MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
+
+        server.expect(once(), requestTo("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=test-key"))
+                .andExpect(method(HttpMethod.POST))
+                .andRespond(withBadRequest());
+
+        GeminiClientService service = new GeminiClientService(
+                builder.build(),
+                "test-key",
+                "gemini-3.5-flash-lite",
+                "gemini-3.5-flash-lite,gemini-3.1-flash-lite",
+                10000,
+                25000
+        );
+
+        assertThatThrownBy(() -> service.generateContent("Bad payload"))
+                .isInstanceOf(AiServiceUnavailableException.class)
+                .hasMessageContaining("400");
+        server.verify();
+    }
+
+    @Test
+    void stripsMarkdownFencesExtractsJsonAndOmitsThinkingConfig() {
+        RestClient.Builder builder = RestClient.builder();
+        MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
+
+        String fencedBody = """
+                {
+                  "candidates": [
+                    {
+                      "content": {
+                        "parts": [
+                          { "text": "Here is the JSON:\\n```json\\n{\\"title\\":\\"Quiz\\"}\\n```" }
+                        ]
+                      }
+                    }
+                  ]
+                }
+                """;
+
+        server.expect(once(), requestTo("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=test-key"))
+                .andExpect(method(HttpMethod.POST))
+                .andExpect(content().string(Matchers.allOf(
+                        Matchers.containsString("\"maxOutputTokens\":8192"),
+                        Matchers.containsString("\"temperature\":0.25"),
+                        Matchers.not(Matchers.containsString("thinkingConfig")),
+                        Matchers.not(Matchers.containsString("thinkingBudget"))
+                )))
+                .andRespond(withSuccess(fencedBody, MediaType.APPLICATION_JSON));
+
+        GeminiClientService service = new GeminiClientService(
+                builder.build(),
+                "test-key",
+                "gemini-3.5-flash-lite",
+                "gemini-3.5-flash-lite,gemini-3.1-flash-lite",
+                10000,
+                25000
+        );
+
+        @SuppressWarnings("unchecked")
+        Map<String, Object> result = service.generateEntity("Generate quiz", Map.class);
+        assertThat(result).containsEntry("title", "Quiz");
+        server.verify();
+    }
+
+    @Test
     void throwsAiServiceUnavailableWhenAllModelsFail() {
         RestClient.Builder builder = RestClient.builder();
         MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
@@ -169,4 +240,3 @@ class GeminiClientServiceTest {
                 .containsEntry("code", "AI_UNAVAILABLE");
     }
 }
-

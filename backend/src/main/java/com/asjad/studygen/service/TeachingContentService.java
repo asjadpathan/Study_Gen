@@ -7,26 +7,18 @@ import com.asjad.studygen.dto.roadmap.ModuleLearnMoreResponse;
 import com.asjad.studygen.entity.Module;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import org.springframework.beans.factory.annotation.Value;
-import org.springframework.http.MediaType;
+import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
-import org.springframework.web.client.RestClient;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 
 @Service
+@RequiredArgsConstructor
 public class TeachingContentService {
 
-    @Value("${gemini.api.key:}")
-    private String geminiApiKey;
-
-    @Value("${gemini.model:gemini-3.6-flash}")
-    private String geminiModel;
-
+    private final GeminiClientService geminiClientService;
     private final ObjectMapper objectMapper = new ObjectMapper();
-    private RestClient restClient;
 
     public List<Module> buildCurriculumForTopic(String topic) {
         String lower = topic.toLowerCase();
@@ -626,49 +618,8 @@ public class TeachingContentService {
         return generateFallbackLearnMore(roadmapTopic, module.getTitle(), partTitle, partLevel, contentBody);
     }
 
-    private String resolveApiKey() {
-        if (this.geminiApiKey != null && !this.geminiApiKey.isBlank() && !this.geminiApiKey.startsWith("${")) {
-            return this.geminiApiKey.trim();
-        }
-        String sysProp = System.getProperty("GOOGLE_GENAI_API_KEY");
-        if (sysProp != null && !sysProp.isBlank()) {
-            return sysProp.trim();
-        }
-        String envVal = System.getenv("GOOGLE_GENAI_API_KEY");
-        if (envVal != null && !envVal.isBlank()) {
-            return envVal.trim();
-        }
-        String geminiEnv = System.getenv("GEMINI_API_KEY");
-        if (geminiEnv != null && !geminiEnv.isBlank()) {
-            return geminiEnv.trim();
-        }
-        for (String path : List.of(".env", "backend/.env", "../.env")) {
-            try {
-                java.io.File f = new java.io.File(path);
-                if (f.exists() && f.isFile()) {
-                    for (String line : java.nio.file.Files.readAllLines(f.toPath())) {
-                        line = line.trim();
-                        if (line.startsWith("GOOGLE_GENAI_API_KEY=")) {
-                            String k = line.substring("GOOGLE_GENAI_API_KEY=".length()).trim();
-                            if (!k.isBlank()) return k;
-                        }
-                    }
-                }
-            } catch (Exception ignored) {}
-        }
-        return null;
-    }
-
     private ModuleLearnMoreResponse callGeminiForLearnMore(String topic, String moduleTitle, String partTitle, String partLevel, String contentBody) {
         try {
-            String apiKey = resolveApiKey();
-            if (apiKey == null || apiKey.isBlank()) {
-                return null;
-            }
-
-            String model = "gemini-3.8-flash";
-            String url = "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent?key=" + apiKey;
-
             String prompt = """
                     You are a world-class principal software engineer and CS professor. A student needs an extensive, high-impact "Learn More" deep dive for this topic:
                     Overall Track/Topic: %s
@@ -694,69 +645,39 @@ public class TeachingContentService {
                     CRITICAL: Return ONLY valid raw JSON without markdown code fences.
                     """.formatted(topic, moduleTitle, partTitle, partLevel, contentBody);
 
-            Map<String, Object> body = Map.of(
-                    "contents", List.of(
-                            Map.of("parts", List.of(Map.of("text", prompt)))
-                    ),
-                    "generationConfig", Map.of(
-                            "temperature", 0.4,
-                            "maxOutputTokens", 1600
-                    )
-            );
+            String rawText = geminiClientService.generateContent(prompt);
+            if (rawText != null && !rawText.isBlank()) {
+                String cleanJson = rawText.replaceAll("^```json\\s*", "").replaceAll("```\\s*$", "").trim();
+                JsonNode parsed = objectMapper.readTree(cleanJson);
 
-            if (this.restClient == null) {
-                this.restClient = RestClient.builder().build();
-            }
-
-            String responseJson = this.restClient.post()
-                    .uri(url)
-                    .contentType(MediaType.APPLICATION_JSON)
-                    .body(body)
-                    .retrieve()
-                    .body(String.class);
-
-            if (responseJson != null) {
-                JsonNode root = objectMapper.readTree(responseJson);
-                JsonNode candidates = root.path("candidates");
-                if (candidates.isArray() && !candidates.isEmpty()) {
-                    JsonNode parts = candidates.get(0).path("content").path("parts");
-                    if (parts.isArray() && !parts.isEmpty()) {
-                        String rawText = parts.get(0).path("text").asText();
-                        if (rawText != null && !rawText.isBlank()) {
-                            String cleanJson = rawText.replaceAll("^```json\\s*", "").replaceAll("```\\s*$", "").trim();
-                            JsonNode parsed = objectMapper.readTree(cleanJson);
-
-                            List<String> useCases = new ArrayList<>();
-                            if (parsed.path("realWorldUseCases").isArray()) {
-                                parsed.path("realWorldUseCases").forEach(node -> useCases.add(node.asText()));
-                            }
-                            List<String> bestPractices = new ArrayList<>();
-                            if (parsed.path("bestPractices").isArray()) {
-                                parsed.path("bestPractices").forEach(node -> bestPractices.add(node.asText()));
-                            }
-                            List<InterviewQnADTO> questions = new ArrayList<>();
-                            if (parsed.path("interviewQuestions").isArray()) {
-                                parsed.path("interviewQuestions").forEach(qNode -> {
-                                    questions.add(new InterviewQnADTO(
-                                            qNode.path("question").asText("Technical Question"),
-                                            qNode.path("answer").asText("Model technical answer.")
-                                    ));
-                                });
-                            }
-
-                            return new ModuleLearnMoreResponse(
-                                    parsed.path("title").asText(partTitle + " — Comprehensive Deep Dive"),
-                                    parsed.path("summary").asText("In-depth technical breakdown and production guide for " + partTitle),
-                                    parsed.path("deepDiveMarkdown").asText(),
-                                    parsed.path("codeSnippet").asText(),
-                                    parsed.path("codeLanguage").asText("code"),
-                                    useCases,
-                                    bestPractices,
-                                    questions
-                            );
-                        }
-                    }
+                List<String> useCases = new ArrayList<>();
+                if (parsed.path("realWorldUseCases").isArray()) {
+                    parsed.path("realWorldUseCases").forEach(node -> useCases.add(node.asText()));
                 }
+                List<String> bestPractices = new ArrayList<>();
+                if (parsed.path("bestPractices").isArray()) {
+                    parsed.path("bestPractices").forEach(node -> bestPractices.add(node.asText()));
+                }
+                List<InterviewQnADTO> questions = new ArrayList<>();
+                if (parsed.path("interviewQuestions").isArray()) {
+                    parsed.path("interviewQuestions").forEach(qNode -> {
+                        questions.add(new InterviewQnADTO(
+                                qNode.path("question").asText("Technical Question"),
+                                qNode.path("answer").asText("Model technical answer.")
+                        ));
+                    });
+                }
+
+                return new ModuleLearnMoreResponse(
+                        parsed.path("title").asText(partTitle + " — Comprehensive Deep Dive"),
+                        parsed.path("summary").asText("In-depth technical breakdown and production guide for " + partTitle),
+                        parsed.path("deepDiveMarkdown").asText(),
+                        parsed.path("codeSnippet").asText(),
+                        parsed.path("codeLanguage").asText("code"),
+                        useCases,
+                        bestPractices,
+                        questions
+                );
             }
         } catch (Exception ignored) {
             // Fall through to rich topic-tailored fallback

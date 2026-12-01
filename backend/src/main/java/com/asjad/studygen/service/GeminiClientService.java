@@ -188,16 +188,17 @@ public class GeminiClientService {
                 } catch (HttpClientErrorException e) {
                     lastError = e;
                     HttpStatusCode status = e.getStatusCode();
-                    if (status.value() == 401 || status.value() == 403) {
-                        throw new AiServiceUnavailableException(
-                                "Gemini API authentication failed (" + status.value() + ").", e);
-                    }
                     if (status.value() == 429) {
                         log.warn("Gemini model '{}' rate-limited (429). Moving immediately to next fallback.", model);
                         break; // Do not retry same model on 429
                     }
-                    log.warn("Gemini model '{}' returned client error {}: {}", model, status.value(), e.getMessage());
-                    break;
+                    if (status.value() == 401 || status.value() == 403) {
+                        throw new AiServiceUnavailableException(
+                                "Gemini API authentication failed (" + status.value() + ").", e);
+                    }
+                    // Do not retry other models on 400 INVALID_ARGUMENT or other non-transient 4xx errors
+                    throw new AiServiceUnavailableException(
+                            "Gemini API rejected request (" + status.value() + "): " + e.getMessage(), e);
                 } catch (HttpServerErrorException e) {
                     lastError = e;
                     int status = e.getStatusCode().value();
@@ -207,8 +208,12 @@ public class GeminiClientService {
                         sleepBriefBackoff();
                         continue;
                     }
-                    log.warn("Gemini model '{}' returned server error {}: {}", model, status, e.getMessage());
-                    break;
+                    if (status == 500 || status == 502 || status == 503 || status == 504) {
+                        log.warn("Gemini model '{}' returned transient server error {}. Moving to next fallback.", model, status);
+                        break;
+                    }
+                    throw new AiServiceUnavailableException(
+                            "Gemini API returned non-transient server error " + status + ".", e);
                 } catch (ResourceAccessException e) {
                     lastError = e;
                     log.warn("Gemini model '{}' timed out or failed to connect: {}", model, e.getMessage());
@@ -239,7 +244,11 @@ public class GeminiClientService {
                 "contents", List.of(
                         Map.of("parts", List.of(Map.of("text", prompt)))
                 ),
-                "generationConfig", Map.of("responseMimeType", "application/json")
+                "generationConfig", Map.of(
+                        "responseMimeType", "application/json",
+                        "temperature", 0.25,
+                        "maxOutputTokens", 8192
+                )
         );
     }
 
@@ -269,8 +278,13 @@ public class GeminiClientService {
         String trimmed = raw.trim();
         if (trimmed.startsWith("```")) {
             trimmed = trimmed.replaceAll("^```[a-zA-Z]*\\s*", "")
-                    .replaceAll("```$", "")
+                    .replaceAll("```\\s*$", "")
                     .trim();
+        }
+        int firstBrace = trimmed.indexOf('{');
+        int lastBrace = trimmed.lastIndexOf('}');
+        if (firstBrace >= 0 && lastBrace > firstBrace) {
+            return trimmed.substring(firstBrace, lastBrace + 1);
         }
         return trimmed;
     }
