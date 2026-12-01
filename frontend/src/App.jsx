@@ -3,6 +3,7 @@ import { AuthProvider } from './context/AuthContext'
 import { ThemeProvider } from './context/ThemeContext'
 import ProtectedRoute from './components/ProtectedRoute'
 import PublicLayout from './components/PublicLayout'
+import ErrorBoundary from './components/ErrorBoundary'
 import AppShell from './layouts/AppShell'
 
 // Pages
@@ -35,7 +36,8 @@ function App() {
     <ThemeProvider>
       <AuthProvider>
         <BrowserRouter>
-          <Routes>
+          <ErrorBoundary>
+            <Routes>
             {/* Public Routes with Shared Navbar & Footer Layout */}
             <Route element={<PublicLayout />}>
               <Route path="/" element={<Landing />} />
@@ -78,7 +80,8 @@ function App() {
 
           {/* Fallback for unauthenticated routes */}
           <Route path="*" element={<NotFound />} />
-        </Routes>
+            </Routes>
+          </ErrorBoundary>
       </BrowserRouter>
     </AuthProvider>
     </ThemeProvider>

@@ -1,7 +1,8 @@
-import React, { useState, useEffect } from 'react';
-import { useLocation, useNavigate } from 'react-router-dom';
+import React, { useState, useEffect, useCallback } from 'react';
+import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import axiosInstance from '../../services/axiosInstance';
 import { useToast } from '../../context/ToastContext';
+import ErrorCard from '../../components/ErrorCard';
 import styles from './DiagnosticTest.module.css';
 
 const DEFAULT_QUESTIONS = [
@@ -57,16 +58,24 @@ const DEFAULT_QUESTIONS = [
   },
 ];
 
+const FALLBACK_TOPIC = 'Full-Stack Software Engineering';
+
 const DiagnosticTest = () => {
   const location = useLocation();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   const { addToast } = useToast();
 
   const formData = location.state?.formData;
-  const targetTopic = formData?.targetTopic || 'Full-Stack Software Engineering';
+  const roadmapId = searchParams.get('roadmapId');
+  const queryTopic = searchParams.get('topic');
+  const initialTopic = formData?.targetTopic?.trim() || queryTopic?.trim() || '';
   const knownSkillsStr = (formData?.knownSkills || []).join(', ');
 
+  const [targetTopic, setTargetTopic] = useState(initialTopic || FALLBACK_TOPIC);
+  const [targetRole, setTargetRole] = useState(formData?.targetRole || 'Software Engineer');
   const [loading, setLoading] = useState(true);
+  const [fetchError, setFetchError] = useState(null);
   const [assessmentId, setAssessmentId] = useState(null);
   const [questions, setQuestions] = useState([]);
   const [currentQIndex, setCurrentQIndex] = useState(0);
@@ -78,42 +87,65 @@ const DiagnosticTest = () => {
   const [result, setResult] = useState(null); // { score, passed, assessedLevel, feedback }
   const [generatingRoadmap, setGeneratingRoadmap] = useState(false);
 
+  const loadDiagnostic = useCallback(async (isCancelledRef) => {
+    setLoading(true);
+    setFetchError(null);
+
+    let resolvedTopic = initialTopic || FALLBACK_TOPIC;
+    let resolvedRole = formData?.targetRole || 'Software Engineer';
+
+    try {
+      if (!initialTopic && roadmapId) {
+        try {
+          const roadmapRes = await axiosInstance.get(`/roadmaps/${roadmapId}`);
+          if (!isCancelledRef.current && roadmapRes.data) {
+            resolvedTopic = roadmapRes.data?.title?.trim() || resolvedTopic;
+            resolvedRole = roadmapRes.data?.targetRole?.trim() || resolvedRole;
+            setTargetTopic(resolvedTopic);
+            setTargetRole(resolvedRole);
+          }
+        } catch (roadmapErr) {
+          console.warn('Could not load roadmap context for diagnostic:', roadmapErr);
+        }
+      } else if (!isCancelledRef.current) {
+        setTargetTopic(resolvedTopic);
+        setTargetRole(resolvedRole);
+      }
+
+      const res = await axiosInstance.post('/assessments/diagnostic/generate', {
+        topic: resolvedTopic,
+        claimedPrerequisites: knownSkillsStr,
+      });
+
+      if (!isCancelledRef.current && res.data?.id && res.data?.questions?.length > 0) {
+        setAssessmentId(res.data.id);
+        const qList = res.data.questions.map((q, idx) => ({
+          id: q.id || idx,
+          questionText: q.questionText,
+          options: q.options || [],
+        }));
+        setQuestions(qList.slice(0, 5));
+      } else if (!isCancelledRef.current) {
+        setQuestions(DEFAULT_QUESTIONS);
+      }
+    } catch (err) {
+      console.warn('Diagnostic generation fallback used:', err);
+      if (!isCancelledRef.current) {
+        setQuestions(DEFAULT_QUESTIONS);
+      }
+    } finally {
+      if (!isCancelledRef.current) setLoading(false);
+    }
+  }, [initialTopic, roadmapId, formData?.targetRole, knownSkillsStr]);
+
   // Generate 5-question diagnostic assessment on mount
   useEffect(() => {
-    let isCancelled = false;
-    const fetchDiagnostic = async () => {
-      setLoading(true);
-      try {
-        const res = await axiosInstance.post('/assessments/diagnostic/generate', {
-          topic: targetTopic,
-          claimedPrerequisites: knownSkillsStr,
-        });
-
-        if (!isCancelled && res.data?.id && res.data?.questions?.length > 0) {
-          setAssessmentId(res.data.id);
-          // Map questions
-          const qList = res.data.questions.map((q, idx) => ({
-            id: q.id || idx,
-            questionText: q.questionText,
-            options: q.options || [],
-          }));
-          setQuestions(qList.slice(0, 5));
-        } else if (!isCancelled) {
-          setQuestions(DEFAULT_QUESTIONS);
-        }
-      } catch (err) {
-        console.warn('Diagnostic generation fallback used:', err);
-        if (!isCancelled) setQuestions(DEFAULT_QUESTIONS);
-      } finally {
-        if (!isCancelled) setLoading(false);
-      }
-    };
-
-    fetchDiagnostic();
+    const isCancelledRef = { current: false };
+    loadDiagnostic(isCancelledRef);
     return () => {
-      isCancelled = true;
+      isCancelledRef.current = true;
     };
-  }, [targetTopic, knownSkillsStr]);
+  }, [loadDiagnostic]);
 
   const handleSelectOption = (optIndex) => {
     setSelectedAnswers((prev) => ({
@@ -142,7 +174,7 @@ const DiagnosticTest = () => {
         score = res.data?.score ?? 75;
       } else {
         // Mock score calculation if test was offline fallback
-        score = Math.round((answeredCount / total) * 80);
+        score = total > 0 ? Math.round((answeredCount / total) * 80) : 0;
       }
 
       // Determine assessed baseline level
@@ -191,8 +223,8 @@ const DiagnosticTest = () => {
     setGeneratingRoadmap(true);
     try {
       const payload = {
-        targetTopic: targetTopic,
-        targetRole: formData?.targetRole || 'Software Engineer',
+        targetTopic: formData?.targetTopic?.trim() || targetTopic,
+        targetRole: formData?.targetRole || targetRole || 'Software Engineer',
         selfAssessedBaseline: result?.assessedLevel || formData?.selfLevel || 'INTERMEDIATE',
         hoursPerWeek: formData?.hoursPerWeek || 10,
         learningStyle: formData?.learningStyle || 'PRACTICAL',
@@ -211,6 +243,8 @@ const DiagnosticTest = () => {
     }
   };
 
+  const displayTopic = formData?.targetTopic?.trim() || targetTopic || FALLBACK_TOPIC;
+
   if (loading) {
     return (
       <div className={styles.container}>
@@ -218,7 +252,7 @@ const DiagnosticTest = () => {
           <div className={styles.spinner} />
           <h2 className={styles.title}>Generating 5-Question Diagnostic Assessment...</h2>
           <p className={styles.subtitle}>
-            Analyzing target topic <strong>"{formData.targetTopic}"</strong> to calibrate your starting knowledge.
+            Analyzing target topic <strong>"{displayTopic}"</strong> to calibrate your starting knowledge.
           </p>
         </div>
       </div>
@@ -226,15 +260,29 @@ const DiagnosticTest = () => {
   }
 
   const currentQ = questions[currentQIndex] || questions[0];
+
+  if (fetchError || !currentQ) {
+    return (
+      <div className={styles.container}>
+        <ErrorCard
+          status={503}
+          title="Unable to load diagnostic assessment"
+          message={fetchError || 'No diagnostic questions are available right now. Please try again.'}
+          onRetry={() => loadDiagnostic({ current: false })}
+        />
+      </div>
+    );
+  }
+
   const progressPercent = Math.round(((currentQIndex + 1) / questions.length) * 100);
 
   return (
     <div className={styles.container}>
       <header className={styles.header}>
         <span className={styles.badge}>Step 2: Baseline Diagnostic Assessment</span>
-        <h1 className={styles.title}>Knowledge Calibration for {formData.targetTopic}</h1>
+        <h1 className={styles.title}>Knowledge Calibration for {displayTopic}</h1>
         <p className={styles.subtitle}>
-          Answer these 5 baseline questions so we can generate modules tailored to your exact proficiency.
+          Answer these {questions.length} baseline questions so we can generate modules tailored to your exact proficiency.
         </p>
       </header>
 
@@ -257,12 +305,12 @@ const DiagnosticTest = () => {
 
           {/* Options */}
           <div className={styles.optionsGrid}>
-            {currentQ.options.map((opt, oIndex) => {
+            {(currentQ.options || []).map((opt, oIndex) => {
               const isSelected = selectedAnswers[currentQIndex] === oIndex;
               const letter = String.fromCharCode(65 + oIndex);
               return (
                 <button
-                  key={opt}
+                  key={`${currentQIndex}-${oIndex}`}
                   type="button"
                   className={`${styles.optionBtn} ${isSelected ? styles.optionSelected : ''}`}
                   onClick={() => handleSelectOption(oIndex)}

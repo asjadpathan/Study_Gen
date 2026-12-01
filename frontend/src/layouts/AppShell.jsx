@@ -3,6 +3,7 @@ import { Outlet, useNavigate, useLocation } from 'react-router-dom';
 import Sidebar from '../components/Sidebar';
 import TopBar from '../components/TopBar';
 import ChatBotWidget from '../components/ChatBotWidget';
+import ErrorBoundary from '../components/ErrorBoundary';
 import OfflineBanner from '../components/OfflineBanner';
 import RateLimitBanner, { parseRetryAfter } from '../components/RateLimitBanner';
 import { ToastProvider } from '../context/ToastContext';
@@ -66,7 +67,9 @@ const AppShell = () => {
             />
 
             <main className={styles.pageContent}>
-              <Outlet />
+              <ErrorBoundary key={`${location.pathname}${location.search}`}>
+                <Outlet />
+              </ErrorBoundary>
             </main>
           </div>
 
