@@ -95,15 +95,8 @@ class Phase2IntegrationTests {
 
         String token = objectMapper.readTree(registerResult.getResponse().getContentAsString()).get("token").asText();
 
-        // 2. Mock ChatClient for AssessmentService
-        org.springframework.ai.chat.client.ChatClient mockChatClient = mock(org.springframework.ai.chat.client.ChatClient.class);
-        org.springframework.ai.chat.client.ChatClient.ChatClientRequestSpec requestSpec = mock(org.springframework.ai.chat.client.ChatClient.ChatClientRequestSpec.class);
-        org.springframework.ai.chat.client.ChatClient.CallResponseSpec responseSpec = mock(org.springframework.ai.chat.client.ChatClient.CallResponseSpec.class);
-
-        when(mockChatClient.prompt()).thenReturn(requestSpec);
-        when(requestSpec.user(anyString())).thenReturn(requestSpec);
-        when(requestSpec.call()).thenReturn(responseSpec);
-
+        // 2. Mock GeminiClientService for AssessmentService
+        com.asjad.studygen.service.GeminiClientService mockGeminiClient = mock(com.asjad.studygen.service.GeminiClientService.class);
         AiQuizSuggestion mockQuiz = new AiQuizSuggestion(
                 "Kubernetes Basics Quiz",
                 List.of(
@@ -111,9 +104,8 @@ class Phase2IntegrationTests {
                         new AiQuizQuestion("What manages Pod replicas?", List.of("Volume", "Deployment", "Ingress", "ConfigMap"), 1, "Deployments manage replica sets.")
                 )
         );
-
-        when(responseSpec.entity(AiQuizSuggestion.class)).thenReturn(mockQuiz);
-        ReflectionTestUtils.setField(assessmentService, "chatClient", mockChatClient);
+        when(mockGeminiClient.generateEntity(anyString(), org.mockito.ArgumentMatchers.eq(AiQuizSuggestion.class))).thenReturn(mockQuiz);
+        ReflectionTestUtils.setField(assessmentService, "geminiClientService", mockGeminiClient);
 
         // 3. Test Diagnostic Quiz Generation
         DiagnosticQuizRequest diagnosticReq = new DiagnosticQuizRequest("Kubernetes", "Docker basics");
@@ -185,6 +177,12 @@ class Phase2IntegrationTests {
                 "Think of a Pod as a single worker, while a Deployment is the manager ensuring the right number of workers are present.",
                 List.of(new AiQuizQuestion("Who manages replica count?", List.of("Deployment", "Pod"), 0, "Deployment is the manager."))
         );
+        org.springframework.ai.chat.client.ChatClient mockChatClient = mock(org.springframework.ai.chat.client.ChatClient.class);
+        org.springframework.ai.chat.client.ChatClient.ChatClientRequestSpec requestSpec = mock(org.springframework.ai.chat.client.ChatClient.ChatClientRequestSpec.class);
+        org.springframework.ai.chat.client.ChatClient.CallResponseSpec responseSpec = mock(org.springframework.ai.chat.client.ChatClient.CallResponseSpec.class);
+        when(mockChatClient.prompt()).thenReturn(requestSpec);
+        when(requestSpec.user(anyString())).thenReturn(requestSpec);
+        when(requestSpec.call()).thenReturn(responseSpec);
         when(responseSpec.entity(AiRemediationSuggestion.class)).thenReturn(mockRemediation);
         ReflectionTestUtils.setField(remediationService, "chatClient", mockChatClient);
 

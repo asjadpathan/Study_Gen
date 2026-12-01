@@ -1,0 +1,172 @@
+package com.asjad.studygen.service;
+
+import com.asjad.studygen.exception.AiServiceUnavailableException;
+import com.asjad.studygen.exception.GlobalExceptionHandler;
+import org.junit.jupiter.api.Test;
+import org.springframework.http.HttpMethod;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
+import org.springframework.test.web.client.MockRestServiceServer;
+import org.springframework.web.client.RestClient;
+
+import java.util.List;
+import java.util.Map;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.springframework.test.web.client.ExpectedCount.once;
+import static org.springframework.test.web.client.ExpectedCount.times;
+import static org.springframework.test.web.client.match.MockRestRequestMatchers.method;
+import static org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo;
+import static org.springframework.test.web.client.response.MockRestResponseCreators.withStatus;
+import static org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess;
+
+class GeminiClientServiceTest {
+
+    private static final String SUCCESS_BODY = """
+            {
+              "candidates": [
+                {
+                  "content": {
+                    "parts": [
+                      { "text": "Hello from Gemini" }
+                    ]
+                  }
+                }
+              ]
+            }
+            """;
+
+    @Test
+    void throwsImmediatelyWhenApiKeyIsMissing() {
+        RestClient.Builder builder = RestClient.builder();
+        MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
+
+        GeminiClientService service = new GeminiClientService(
+                builder.build(),
+                "   ",
+                "gemini-3.5-flash-lite",
+                "gemini-3.5-flash-lite,gemini-3.1-flash-lite",
+                10000,
+                25000
+        );
+
+        assertThatThrownBy(() -> service.generateContent("Test prompt"))
+                .isInstanceOf(AiServiceUnavailableException.class)
+                .hasMessageContaining("API key");
+
+        server.verify(); // Zero HTTP requests made
+    }
+
+    @Test
+    void deduplicatesOrderedModelListWithPrimaryFirst() {
+        GeminiClientService service = new GeminiClientService(
+                null,
+                "test-key",
+                "gemini-3.5-flash-lite",
+                "gemini-3.5-flash-lite, gemini-3.1-flash-lite, gemini-4-neon, gemini-3.1-flash-lite",
+                10000,
+                25000
+        );
+
+        List<String> models = service.resolveOrderedModels();
+        assertThat(models).containsExactly(
+                "gemini-3.5-flash-lite",
+                "gemini-3.1-flash-lite",
+                "gemini-4-neon"
+        );
+    }
+
+    @Test
+    void doesNotRetrySameModelOn429AndFallsBackImmediately() {
+        RestClient.Builder builder = RestClient.builder();
+        MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
+
+        server.expect(once(), requestTo("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=test-key"))
+                .andExpect(method(HttpMethod.POST))
+                .andRespond(withStatus(HttpStatus.TOO_MANY_REQUESTS));
+
+        server.expect(once(), requestTo("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent?key=test-key"))
+                .andExpect(method(HttpMethod.POST))
+                .andRespond(withSuccess(SUCCESS_BODY, MediaType.APPLICATION_JSON));
+
+        GeminiClientService service = new GeminiClientService(
+                builder.build(),
+                "test-key",
+                "gemini-3.5-flash-lite",
+                "gemini-3.5-flash-lite,gemini-3.1-flash-lite",
+                10000,
+                25000
+        );
+
+        String result = service.generateContent("Explain indexing");
+        assertThat(result).isEqualTo("Hello from Gemini");
+        server.verify();
+    }
+
+    @Test
+    void retriesAtMostOnceOn503ThenFallsBack() {
+        RestClient.Builder builder = RestClient.builder();
+        MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
+
+        server.expect(times(2), requestTo("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=test-key"))
+                .andExpect(method(HttpMethod.POST))
+                .andRespond(withStatus(HttpStatus.SERVICE_UNAVAILABLE));
+
+        server.expect(once(), requestTo("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent?key=test-key"))
+                .andExpect(method(HttpMethod.POST))
+                .andRespond(withSuccess(SUCCESS_BODY, MediaType.APPLICATION_JSON));
+
+        GeminiClientService service = new GeminiClientService(
+                builder.build(),
+                "test-key",
+                "gemini-3.5-flash-lite",
+                "gemini-3.5-flash-lite,gemini-3.1-flash-lite",
+                10000,
+                25000
+        );
+
+        String result = service.generateContent("Explain indexing");
+        assertThat(result).isEqualTo("Hello from Gemini");
+        server.verify();
+    }
+
+    @Test
+    void throwsAiServiceUnavailableWhenAllModelsFail() {
+        RestClient.Builder builder = RestClient.builder();
+        MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
+
+        server.expect(once(), requestTo("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=test-key"))
+                .andRespond(withStatus(HttpStatus.TOO_MANY_REQUESTS));
+        server.expect(once(), requestTo("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent?key=test-key"))
+                .andRespond(withStatus(HttpStatus.TOO_MANY_REQUESTS));
+
+        GeminiClientService service = new GeminiClientService(
+                builder.build(),
+                "test-key",
+                "gemini-3.5-flash-lite",
+                "gemini-3.5-flash-lite,gemini-3.1-flash-lite",
+                10000,
+                25000
+        );
+
+        assertThatThrownBy(() -> service.generateContent("Test prompt"))
+                .isInstanceOf(AiServiceUnavailableException.class);
+        server.verify();
+    }
+
+    @Test
+    void globalExceptionHandlerReturns503WithAiUnavailableCode() {
+        GlobalExceptionHandler handler = new GlobalExceptionHandler();
+        ResponseEntity<Map<String, String>> response = handler.handleAiServiceUnavailable(
+                new AiServiceUnavailableException("All models busy")
+        );
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+        assertThat(response.getBody())
+                .containsEntry("error", "All models busy")
+                .containsEntry("code", "AI_UNAVAILABLE");
+    }
+}
+

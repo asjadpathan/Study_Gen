@@ -9,10 +9,8 @@ import com.asjad.studygen.entity.Module;
 import com.asjad.studygen.repository.*;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -28,31 +26,16 @@ public class AssessmentService {
     private final AssessmentRepository assessmentRepository;
     private final ModuleRepository moduleRepository;
     private final UserAssessmentAttemptRepository attemptRepository;
-    private final ChatClient.Builder chatClientBuilder;
+    private final GeminiClientService geminiClientService;
     private final PromptRegistry promptRegistry;
 
-    private ChatClient chatClient;
     private final ObjectMapper objectMapper = new ObjectMapper();
-
-    @PostConstruct
-    void init() {
-        this.chatClient = chatClientBuilder.build();
-    }
 
     @Transactional
     public AssessmentResponse generateDiagnosticQuiz(User user, DiagnosticQuizRequest request) {
         String prompt = promptRegistry.assessmentDiagnosticQuiz(request.topic(), request.claimedPrerequisites());
 
-        AiQuizSuggestion suggestion;
-        try {
-            suggestion = chatClient.prompt()
-                    .user(prompt)
-                    .call()
-                    .entity(AiQuizSuggestion.class);
-        } catch (Exception e) {
-            log.warn("AI diagnostic quiz generation failed: {}. Using fallback.", e.getMessage(), e);
-            suggestion = fallbackQuiz(request.topic());
-        }
+        AiQuizSuggestion suggestion = geminiClientService.generateEntity(prompt, AiQuizSuggestion.class);
 
         Assessment assessment = new Assessment();
         assessment.setTitle("Diagnostic: " + request.topic());
@@ -75,16 +58,7 @@ public class AssessmentService {
 
         String prompt = promptRegistry.assessmentModuleQuiz(module.getTitle(), module.getDescription());
 
-        AiQuizSuggestion suggestion;
-        try {
-            suggestion = chatClient.prompt()
-                    .user(prompt)
-                    .call()
-                    .entity(AiQuizSuggestion.class);
-        } catch (Exception e) {
-            log.warn("AI module assessment generation failed for module {}: {}. Using fallback.", module.getTitle(), e.getMessage(), e);
-            suggestion = fallbackQuiz(module.getTitle());
-        }
+        AiQuizSuggestion suggestion = geminiClientService.generateEntity(prompt, AiQuizSuggestion.class);
 
         Assessment assessment = new Assessment();
         assessment.setModule(module);
