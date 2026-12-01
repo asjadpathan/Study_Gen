@@ -1,5 +1,7 @@
 package com.asjad.studygen.service;
 
+import com.asjad.studygen.dto.ai.AiQuizSuggestion;
+import com.asjad.studygen.dto.ai.AiRoadmapSuggestion;
 import com.asjad.studygen.exception.AiServiceUnavailableException;
 import com.asjad.studygen.exception.GlobalExceptionHandler;
 import org.hamcrest.Matchers;
@@ -59,7 +61,7 @@ class GeminiClientServiceTest {
                 .isInstanceOf(AiServiceUnavailableException.class)
                 .hasMessageContaining("API key");
 
-        server.verify(); // Zero HTTP requests made
+        server.verify();
     }
 
     @Test
@@ -200,6 +202,132 @@ class GeminiClientServiceTest {
         @SuppressWarnings("unchecked")
         Map<String, Object> result = service.generateEntity("Generate quiz", Map.class);
         assertThat(result).containsEntry("title", "Quiz");
+        server.verify();
+    }
+
+    @Test
+    void normalizesQuizJsonWithQuestionKeyAndUnknownFields() {
+        RestClient.Builder builder = RestClient.builder();
+        MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
+
+        String body = """
+                {
+                  "candidates": [
+                    {
+                      "content": {
+                        "parts": [
+                          {
+                            "text": "{\\"title\\":\\"AI ML Diagnostic\\",\\"difficulty\\":\\"beginner\\",\\"question\\":[{\\"question\\":\\"What is gradient descent?\\",\\"choices\\":[\\"An optimizer\\",\\"A dataset\\",\\"A loss\\",\\"A layer\\"],\\"correctIndex\\":0,\\"explanation\\":\\"It minimizes loss.\\",\\"topic\\":\\"Optimization\\"}]}"
+                          }
+                        ]
+                      }
+                    }
+                  ]
+                }
+                """;
+
+        server.expect(once(), requestTo("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=test-key"))
+                .andExpect(method(HttpMethod.POST))
+                .andRespond(withSuccess(body, MediaType.APPLICATION_JSON));
+
+        GeminiClientService service = new GeminiClientService(
+                builder.build(),
+                "test-key",
+                "gemini-3.5-flash-lite",
+                "gemini-3.5-flash-lite",
+                10000,
+                25000
+        );
+
+        AiQuizSuggestion suggestion = service.generateEntity("Generate quiz", AiQuizSuggestion.class);
+        assertThat(suggestion.title()).isEqualTo("AI ML Diagnostic");
+        assertThat(suggestion.questions()).hasSize(1);
+        assertThat(suggestion.questions().get(0).questionText()).isEqualTo("What is gradient descent?");
+        assertThat(suggestion.questions().get(0).options()).containsExactly("An optimizer", "A dataset", "A loss", "A layer");
+        assertThat(suggestion.questions().get(0).correctAnswerIndex()).isEqualTo(0);
+        server.verify();
+    }
+
+    @Test
+    void normalizesQuizJsonWhenResponseIsTopLevelArray() {
+        RestClient.Builder builder = RestClient.builder();
+        MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
+
+        String body = """
+                {
+                  "candidates": [
+                    {
+                      "content": {
+                        "parts": [
+                          {
+                            "text": "[{\\"questionText\\":\\"What is overfitting?\\",\\"options\\":[\\"Memorizing noise\\",\\"Undertraining\\",\\"Normalization\\",\\"Batching\\"],\\"correctAnswerIndex\\":0,\\"explanation\\":\\"Poor generalization.\\"}]"
+                          }
+                        ]
+                      }
+                    }
+                  ]
+                }
+                """;
+
+        server.expect(once(), requestTo("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=test-key"))
+                .andExpect(method(HttpMethod.POST))
+                .andRespond(withSuccess(body, MediaType.APPLICATION_JSON));
+
+        GeminiClientService service = new GeminiClientService(
+                builder.build(),
+                "test-key",
+                "gemini-3.5-flash-lite",
+                "gemini-3.5-flash-lite",
+                10000,
+                25000
+        );
+
+        AiQuizSuggestion suggestion = service.generateEntity("Generate quiz", AiQuizSuggestion.class);
+        assertThat(suggestion.questions()).hasSize(1);
+        assertThat(suggestion.questions().get(0).questionText()).isEqualTo("What is overfitting?");
+        server.verify();
+    }
+
+    @Test
+    void normalizesRoadmapJsonWithStringConceptsAndUnknownFields() {
+        RestClient.Builder builder = RestClient.builder();
+        MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
+
+        String body = """
+                {
+                  "candidates": [
+                    {
+                      "content": {
+                        "parts": [
+                          {
+                            "text": "{\\"title\\":\\"AI ML\\",\\"extraMeta\\":true,\\"modules\\":[{\\"title\\":\\"Module 1: Math\\",\\"description\\":\\"Linear algebra\\",\\"sequenceOrder\\":0,\\"level\\":\\"BEGINNER\\",\\"concepts\\":[\\"Matrices and Vectors\\",{\\"name\\":\\"Eigenvalues\\"}]}]}"
+                          }
+                        ]
+                      }
+                    }
+                  ]
+                }
+                """;
+
+        server.expect(once(), requestTo("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=test-key"))
+                .andExpect(method(HttpMethod.POST))
+                .andRespond(withSuccess(body, MediaType.APPLICATION_JSON));
+
+        GeminiClientService service = new GeminiClientService(
+                builder.build(),
+                "test-key",
+                "gemini-3.5-flash-lite",
+                "gemini-3.5-flash-lite",
+                10000,
+                25000
+        );
+
+        AiRoadmapSuggestion roadmap = service.generateEntity("Generate roadmap", AiRoadmapSuggestion.class);
+        assertThat(roadmap.title()).isEqualTo("AI ML");
+        assertThat(roadmap.modules()).hasSize(1);
+        assertThat(roadmap.modules().get(0).concepts())
+                .extracting("title")
+                .containsExactly("Matrices and Vectors", "Eigenvalues");
         server.verify();
     }
 

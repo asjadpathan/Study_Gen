@@ -1,8 +1,12 @@
 package com.asjad.studygen.service;
 
+import com.asjad.studygen.dto.ai.AiQuizSuggestion;
+import com.asjad.studygen.dto.ai.AiRoadmapSuggestion;
 import com.asjad.studygen.exception.AiServiceUnavailableException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import jakarta.annotation.PostConstruct;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -115,7 +119,9 @@ public class GeminiClientService {
         String raw = invokeWithFallback(prompt, true);
         String cleaned = stripMarkdownCodeFences(raw);
         try {
-            return objectMapper.readValue(cleaned, responseType);
+            JsonNode root = objectMapper.readTree(cleaned);
+            JsonNode normalized = normalizeJsonForType(root, responseType);
+            return objectMapper.treeToValue(normalized, responseType);
         } catch (Exception e) {
             log.warn("Failed to parse Gemini JSON response into {}: {}", responseType.getSimpleName(), e.getMessage());
             throw new AiServiceUnavailableException("AI returned an invalid structured response.", e);
@@ -282,11 +288,167 @@ public class GeminiClientService {
                     .trim();
         }
         int firstBrace = trimmed.indexOf('{');
+        int firstBracket = trimmed.indexOf('[');
+        if (firstBracket >= 0 && (firstBrace < 0 || firstBracket < firstBrace)) {
+            int lastBracket = trimmed.lastIndexOf(']');
+            if (lastBracket > firstBracket) {
+                return trimmed.substring(firstBracket, lastBracket + 1);
+            }
+        }
         int lastBrace = trimmed.lastIndexOf('}');
         if (firstBrace >= 0 && lastBrace > firstBrace) {
             return trimmed.substring(firstBrace, lastBrace + 1);
         }
         return trimmed;
+    }
+
+    private JsonNode normalizeJsonForType(JsonNode root, Class<?> responseType) {
+        if (root == null) {
+            return null;
+        }
+        if (responseType == AiQuizSuggestion.class) {
+            return normalizeQuizJson(root);
+        }
+        if (responseType == AiRoadmapSuggestion.class) {
+            return normalizeRoadmapJson(root);
+        }
+        return root;
+    }
+
+    private JsonNode normalizeQuizJson(JsonNode root) {
+        ObjectNode obj;
+        if (root.isArray()) {
+            obj = objectMapper.createObjectNode();
+            obj.put("title", "Learning Assessment");
+            obj.set("questions", root);
+        } else if (root.isObject()) {
+            obj = (ObjectNode) root;
+        } else {
+            return root;
+        }
+
+        if (!obj.has("questions") || !obj.get("questions").isArray()) {
+            for (String candidateKey : List.of("question", "quiz", "items")) {
+                if (obj.has(candidateKey)) {
+                    JsonNode candidate = obj.get(candidateKey);
+                    if (candidate.isArray()) {
+                        obj.set("questions", candidate);
+                        break;
+                    } else if (candidate.isObject()) {
+                        ArrayNode wrapped = objectMapper.createArrayNode();
+                        wrapped.add(candidate);
+                        obj.set("questions", wrapped);
+                        break;
+                    }
+                }
+            }
+        }
+
+        JsonNode questionsNode = obj.get("questions");
+        if (questionsNode != null && questionsNode.isArray()) {
+            for (JsonNode qNode : questionsNode) {
+                if (qNode.isObject()) {
+                    normalizeQuizQuestionNode((ObjectNode) qNode);
+                }
+            }
+        }
+
+        return obj;
+    }
+
+    private void normalizeQuizQuestionNode(ObjectNode qObj) {
+        if (!qObj.has("questionText")) {
+            for (String key : List.of("question", "text", "prompt")) {
+                if (qObj.has(key) && qObj.get(key).isTextual()) {
+                    qObj.put("questionText", qObj.get(key).asText());
+                    break;
+                }
+            }
+        }
+        if (!qObj.has("options") || !qObj.get("options").isArray()) {
+            for (String key : List.of("choices", "answers")) {
+                if (qObj.has(key) && qObj.get(key).isArray()) {
+                    qObj.set("options", qObj.get(key));
+                    break;
+                }
+            }
+        }
+        if (!qObj.has("correctAnswerIndex")) {
+            for (String key : List.of("correctIndex", "answerIndex", "correctOptionIndex", "correctAnswer", "answer")) {
+                if (qObj.has(key)) {
+                    JsonNode val = qObj.get(key);
+                    if (val.isInt()) {
+                        qObj.put("correctAnswerIndex", val.asInt());
+                        break;
+                    } else if (val.isTextual()) {
+                        int resolved = resolveAnswerIndex(val.asText(), qObj.get("options"));
+                        if (resolved >= 0) {
+                            qObj.put("correctAnswerIndex", resolved);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private int resolveAnswerIndex(String answerText, JsonNode optionsNode) {
+        if (answerText == null) {
+            return -1;
+        }
+        String trimmed = answerText.trim();
+        if (optionsNode != null && optionsNode.isArray()) {
+            for (int i = 0; i < optionsNode.size(); i++) {
+                if (optionsNode.get(i).asText("").trim().equalsIgnoreCase(trimmed)) {
+                    return i;
+                }
+            }
+        }
+        if (trimmed.length() == 1) {
+            char c = Character.toUpperCase(trimmed.charAt(0));
+            if (c >= 'A' && c <= 'D') {
+                return c - 'A';
+            }
+            if (c >= '0' && c <= '9') {
+                return c - '0';
+            }
+        }
+        return -1;
+    }
+
+    private JsonNode normalizeRoadmapJson(JsonNode root) {
+        ObjectNode obj;
+        if (root.isArray()) {
+            obj = objectMapper.createObjectNode();
+            obj.put("title", "Learning Roadmap");
+            obj.set("modules", root);
+        } else if (root.isObject()) {
+            obj = (ObjectNode) root;
+        } else {
+            return root;
+        }
+
+        JsonNode modulesNode = obj.get("modules");
+        if (modulesNode != null && modulesNode.isArray()) {
+            for (JsonNode modNode : modulesNode) {
+                if (!modNode.isObject()) {
+                    continue;
+                }
+                JsonNode conceptsNode = modNode.get("concepts");
+                if (conceptsNode != null && conceptsNode.isArray()) {
+                    ArrayNode concepts = (ArrayNode) conceptsNode;
+                    for (int i = 0; i < concepts.size(); i++) {
+                        JsonNode c = concepts.get(i);
+                        if (c.isTextual()) {
+                            concepts.set(i, objectMapper.createObjectNode().put("title", c.asText()));
+                        } else if (c.isObject() && !c.has("title") && c.has("name")) {
+                            ((ObjectNode) c).put("title", c.get("name").asText());
+                        }
+                    }
+                }
+            }
+        }
+        return obj;
     }
 
     private void sleepBriefBackoff() {
