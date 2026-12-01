@@ -99,12 +99,21 @@ public class ModuleController {
         String roadmapTopic = module.getRoadmap() != null ? module.getRoadmap().getTitle() : module.getTitle();
         List<ModuleSubPartDTO> subParts = teachingContentService.generateDetailedTeachingSubParts(module, roadmapTopic);
 
-        // Sync completion state with persisted concepts if any
+        // Sync completion state and upgrade legacy placeholder concepts with module-specific content
         List<Concept> concepts = conceptRepository.findByModuleId(id);
         if (concepts != null && !concepts.isEmpty()) {
+            boolean conceptsUpdated = false;
             for (int i = 0; i < Math.min(subParts.size(), concepts.size()); i++) {
                 Concept c = concepts.get(i);
                 ModuleSubPartDTO sp = subParts.get(i);
+                if (c.getTitle() != null && (c.getTitle().contains("Core Concepts & Architectural Theory")
+                        || c.getTitle().contains("Hands-On Code Patterns & Implementation")
+                        || c.getTitle().contains("Production Pitfalls, Optimization & Edge Cases"))) {
+                    c.setTitle(sp.title());
+                    c.setContentBody(sp.contentBody());
+                    c.setSimplifiedRemediationBody(sp.keyTakeaways());
+                    conceptsUpdated = true;
+                }
                 subParts.set(i, new ModuleSubPartDTO(
                         c.getId(),
                         sp.title(),
@@ -115,6 +124,9 @@ public class ModuleController {
                         sp.pitfalls(),
                         c.isCompleted()
                 ));
+            }
+            if (conceptsUpdated) {
+                conceptRepository.saveAll(concepts);
             }
         }
 

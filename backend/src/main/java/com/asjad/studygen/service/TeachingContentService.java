@@ -1,6 +1,8 @@
 package com.asjad.studygen.service;
 
 import com.asjad.studygen.controller.ModuleController.ModuleSubPartDTO;
+import com.asjad.studygen.dto.ai.AiModuleSuggestion;
+import com.asjad.studygen.dto.ai.AiRoadmapSuggestion;
 import com.asjad.studygen.dto.roadmap.InterviewQnADTO;
 import com.asjad.studygen.dto.roadmap.LearnMoreRequest;
 import com.asjad.studygen.dto.roadmap.ModuleLearnMoreResponse;
@@ -8,19 +10,92 @@ import com.asjad.studygen.entity.Module;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 @Service
 @RequiredArgsConstructor
+@Slf4j
 public class TeachingContentService {
 
     private final GeminiClientService geminiClientService;
     private final ObjectMapper objectMapper = new ObjectMapper();
+    private final Map<Long, List<ModuleSubPartDTO>> subPartsCache = Collections.synchronizedMap(
+            new LinkedHashMap<>(128, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<Long, List<ModuleSubPartDTO>> eldest) {
+                    return size() > 250;
+                }
+            }
+    );
+
+    record AiSubPart(
+            String title,
+            String level,
+            String contentBody,
+            String keyTakeaways,
+            String codeSnippet,
+            String pitfalls
+    ) {}
+
+    record AiModuleLessonSuggestion(List<AiSubPart> subParts) {}
 
     public List<Module> buildCurriculumForTopic(String topic) {
+        try {
+            String prompt = """
+                    You are a principal curriculum architect. Design a 10-module progressive learning roadmap for the subject: "%s".
+
+                    REQUIREMENTS:
+                    - Generate exactly 10 modules ordered from Beginner (sequenceOrder 0) to Advanced/Production (sequenceOrder 9).
+                    - Every module title and description MUST be strictly specific to "%s" (e.g. real sub-topics, algorithms, APIs, architectures, and tools of "%s").
+                    - NEVER use generic placeholder titles like "Basic Concepts & Primary Building Blocks", "Working Mechanics & Practical Hands-on", or "Modular Architecture & Component Design".
+                    - Format each title as "Module N: <Specific Topic Name>" (e.g., "Module 1: ...").
+                    - Keep descriptions concise (1 sentence listing concrete sub-topics covered).
+
+                    Return ONLY valid raw JSON matching this schema:
+                    {
+                      "title": "%s",
+                      "modules": [
+                        {
+                          "title": "Module 1: ...",
+                          "description": "...",
+                          "sequenceOrder": 0,
+                          "concepts": []
+                        }
+                      ]
+                    }
+                    """.formatted(topic, topic, topic, topic);
+
+            AiRoadmapSuggestion suggestion = geminiClientService.generateEntity(prompt, AiRoadmapSuggestion.class);
+            if (suggestion != null && suggestion.modules() != null && !suggestion.modules().isEmpty()) {
+                List<AiModuleSuggestion> sorted = suggestion.modules().stream()
+                        .sorted(Comparator.comparingInt(AiModuleSuggestion::sequenceOrder))
+                        .toList();
+                List<Module> aiModules = new ArrayList<>();
+                for (int i = 0; i < sorted.size(); i++) {
+                    AiModuleSuggestion m = sorted.get(i);
+                    String rawTitle = (m.title() != null && !m.title().isBlank()) ? m.title().trim() : "Module " + (i + 1) + ": " + topic + " Part " + (i + 1);
+                    String title = rawTitle.matches("(?i)^Module\\s+\\d+:.*") ? rawTitle : "Module " + (i + 1) + ": " + rawTitle;
+                    String desc = (m.description() != null && !m.description().isBlank()) ? m.description().trim() : "Core concepts and practical patterns in " + topic;
+                    aiModules.add(createModule(title, desc, i));
+                }
+                return aiModules;
+            }
+        } catch (Exception e) {
+            log.warn("AI curriculum generation failed for '{}', falling back to structured syllabus: {}", topic, e.getMessage());
+        }
+
+        return buildFallbackCurriculumForTopic(topic);
+    }
+
+    private List<Module> buildFallbackCurriculumForTopic(String topic) {
         String lower = topic.toLowerCase();
         List<Module> list = new ArrayList<>();
 
@@ -68,18 +143,62 @@ public class TeachingContentService {
             list.add(createModule("Module 8: Global State Management & Context API", "React Context, useReducer pattern, state hoisting, and scalable application store patterns", 7));
             list.add(createModule("Module 9: Performance Optimization & Code Splitting", "React.memo, dynamic import(), lazy loading with Suspense, and eliminating unnecessary re-renders", 8));
             list.add(createModule("Module 10: Production Build, Testing & Deployment", "Vite build pipelines, Vitest/React Testing Library, accessibility (a11y), and deployment", 9));
+        } else if (lower.contains("machine learning") || lower.contains("deep learning") || lower.contains("data science") || lower.matches(".*\\bml\\b.*")) {
+            list.add(createModule("Module 1: Mathematical Foundations for Machine Learning", "Linear algebra, vectors/matrices, probability distributions, Bayes' theorem, and gradient calculus", 0));
+            list.add(createModule("Module 2: Data Preprocessing & Exploratory Data Analysis", "Missing value imputation, feature scaling, encoding categorical variables, and outlier detection", 1));
+            list.add(createModule("Module 3: Supervised Learning: Linear & Logistic Regression", "Cost functions, gradient descent, regularization (L1/L2), and binary classification", 2));
+            list.add(createModule("Module 4: Decision Trees, SVMs & K-Nearest Neighbors", "Information gain, Gini impurity, kernel trick, margin maximization, and distance metrics", 3));
+            list.add(createModule("Module 5: Model Evaluation, Validation & Bias-Variance Tradeoff", "Train/val/test splits, k-fold cross-validation, ROC-AUC, precision/recall, and overfitting", 4));
+            list.add(createModule("Module 6: Ensemble Methods & Gradient Boosting", "Bagging, Random Forests, XGBoost, LightGBM, and hyperparameter tuning with Grid/Random Search", 5));
+            list.add(createModule("Module 7: Unsupervised Learning & Dimensionality Reduction", "K-Means clustering, hierarchical clustering, DBSCAN, PCA, and anomaly detection", 6));
+            list.add(createModule("Module 8: Neural Networks & Deep Learning Fundamentals", "Perceptrons, activation functions, backpropagation, optimizers (Adam/SGD), and PyTorch/TensorFlow", 7));
+            list.add(createModule("Module 9: CNNs, RNNs & Transformer Architectures", "Convolutional layers for vision, sequence modeling, self-attention, and pretrained embeddings", 8));
+            list.add(createModule("Module 10: MLOps, Model Serving & Production Monitoring", "Experiment tracking, model serialization, REST inference APIs, data drift, and CI/CD for ML", 9));
+        } else if (lower.contains("dsa") || lower.contains("data structure") || lower.contains("algorithm")) {
+            list.add(createModule("Module 1: Asymptotic Complexity & Arrays/Strings", "Big-O/Theta/Omega notation, sliding window, two-pointer techniques, and prefix sums", 0));
+            list.add(createModule("Module 2: Hashing, Sets & Frequency Maps", "Hash functions, collision resolution, O(1) lookups, and subarray sum patterns", 1));
+            list.add(createModule("Module 3: Linked Lists, Stacks & Queues", "Singly/doubly linked lists, cycle detection, monotonic stacks, and circular queues", 2));
+            list.add(createModule("Module 4: Recursion, Backtracking & Divide and Conquer", "Call stack frames, permutations, subsets, N-Queens, merge sort, and quicksort", 3));
+            list.add(createModule("Module 5: Binary Search & Order Statistics", "Rotated sorted arrays, binary search on answer space, and quickselect", 4));
+            list.add(createModule("Module 6: Trees, Binary Search Trees & Traversals", "DFS (pre/in/post-order), BFS level-order, LCA, balanced BSTs, and tree serialization", 5));
+            list.add(createModule("Module 7: Heaps, Priority Queues & Tries", "Min/max heaps, top-K problems, median maintenance, and prefix trees for string search", 6));
+            list.add(createModule("Module 8: Graph Representations & Traversals", "Adjacency lists, BFS shortest unweighted path, DFS cycle detection, and topological sort", 7));
+            list.add(createModule("Module 9: Shortest Paths, MST & Union-Find", "Dijkstra, Bellman-Ford, Kruskal/Prim MST, and Disjoint Set Union with path compression", 8));
+            list.add(createModule("Module 10: Dynamic Programming & Greedy Algorithms", "Memoization vs tabulation, knapsack, LIS/LCS, interval scheduling, and DP on trees", 9));
+        } else if (lower.contains("docker") || lower.contains("kubernetes") || lower.contains("devops") || lower.contains("cloud")) {
+            list.add(createModule("Module 1: Linux, Networking & Virtualization Foundations", "Processes, cgroups, namespaces, DNS, TCP/IP ports, and VMs vs containers", 0));
+            list.add(createModule("Module 2: Docker Core & Multi-Stage Dockerfiles", "Images, layers, build caching, non-root users, and minimal Alpine/distroless builds", 1));
+            list.add(createModule("Module 3: Container Networking, Volumes & Docker Compose", "Bridge networks, bind mounts, named volumes, healthchecks, and multi-service orchestration", 2));
+            list.add(createModule("Module 4: Kubernetes Architecture & Core Workloads", "Control plane, kubelet, Pods, ReplicaSets, Deployments, and rolling updates", 3));
+            list.add(createModule("Module 5: Kubernetes Services, Ingress & Configuration", "ClusterIP/NodePort/LoadBalancer, Ingress controllers, ConfigMaps, and Secrets", 4));
+            list.add(createModule("Module 6: CI/CD Pipelines & Artifact Automation", "GitHub Actions workflows, automated testing, container registries, and semantic versioning", 5));
+            list.add(createModule("Module 7: Infrastructure as Code (Terraform)", "Providers, state management, modules, remote backends, and declarative cloud provisioning", 6));
+            list.add(createModule("Module 8: Observability, Logging & Metrics", "Prometheus scraping, Grafana dashboards, structured logging, and distributed tracing", 7));
+            list.add(createModule("Module 9: Container Security, RBAC & Secret Management", "Image vulnerability scanning, Kubernetes RBAC, network policies, and least privilege", 8));
+            list.add(createModule("Module 10: Auto-Scaling, High Availability & Incident Response", "HPA, readiness/liveness probes, blue-green/canary deploys, and post-mortem practices", 9));
+        } else if (lower.contains("system design") || lower.contains("distributed")) {
+            list.add(createModule("Module 1: Scalability Fundamentals & Back-of-the-Envelope Math", "Latency vs throughput, vertical vs horizontal scaling, SLAs/SLOs, and capacity estimation", 0));
+            list.add(createModule("Module 2: DNS, CDNs & Load Balancing", "Anycast DNS, edge caching, L4 vs L7 load balancers, and consistent hashing", 1));
+            list.add(createModule("Module 3: Caching Strategies & Distributed Caches", "Cache-aside, write-through, write-back, eviction policies (LRU/LFU), and cache stampede", 2));
+            list.add(createModule("Module 4: Relational vs NoSQL Databases & Indexing", "B-Trees vs LSM-Trees, document/key-value/wide-column stores, and access pattern modeling", 3));
+            list.add(createModule("Module 5: Database Replication, Partitioning & Sharding", "Leader-follower replication, read replicas, shard keys, and hot-spot mitigation", 4));
+            list.add(createModule("Module 6: Asynchronous Messaging & Event Streaming", "Message queues vs pub/sub, Kafka partitions, consumer groups, and dead-letter queues", 5));
+            list.add(createModule("Module 7: API Gateways, Rate Limiting & Resilience", "Token bucket/sliding window rate limiters, circuit breakers, retries, and idempotency keys", 6));
+            list.add(createModule("Module 8: Consistency Models, CAP & Consensus", "CAP/PACELC theorems, eventual consistency, vector clocks, Raft, and distributed locks", 7));
+            list.add(createModule("Module 9: Search, Notifications & Real-Time Systems", "Inverted indexes, WebSockets/SSE, fan-out on write vs read, and presence systems", 8));
+            list.add(createModule("Module 10: End-to-End System Design Case Studies", "URL shortener, news feed, chat system, ride-sharing, and distributed rate limiter", 9));
         } else {
-            // High-quality progressive curriculum for any general topic
+            // Subject-specific progressive curriculum for any general topic
             list.add(createModule("Module 1: Foundations & Core Principles of " + topic, "Definitions, mental models, key terminology, and foundational primitives of " + topic, 0));
-            list.add(createModule("Module 2: Basic Concepts & Primary Building Blocks", "Essential structures, syntax rules, environment setup, and fundamental components", 1));
-            list.add(createModule("Module 3: Working Mechanics & Practical Hands-on", "Step-by-step implementation, standard patterns, and practical execution workflows", 2));
-            list.add(createModule("Module 4: Data Flow, Input Handling & Validation", "Handling inputs defensively, sanitizing data, and managing state transformations safely", 3));
-            list.add(createModule("Module 5: Modular Architecture & Component Design", "Separation of concerns, modular design, interfaces, and clean code principles", 4));
-            list.add(createModule("Module 6: Essential Libraries, Tools & Ecosystem", "Ecosystem tooling, dependencies, package management, and developer utilities", 5));
-            list.add(createModule("Module 7: Error Handling, Debugging & Reliability", "Exception handling, edge cases, logging strategies, and defensive fault tolerance", 6));
-            list.add(createModule("Module 8: Advanced Techniques & In-Depth Mechanics", "Deep dive into performance, scalability, concurrency, and advanced paradigms", 7));
-            list.add(createModule("Module 9: Optimization, Security & Best Practices", "Performance tuning, resource management, security vulnerabilities, and industry standards", 8));
-            list.add(createModule("Module 10: Production Deployment & Capstone Mastery", "End-to-end implementation, automated testing, deployment configurations, and monitoring", 9));
+            list.add(createModule("Module 2: Core Syntax, Structures & Setup in " + topic, "Essential structures, core rules, environment setup, and fundamental components of " + topic, 1));
+            list.add(createModule("Module 3: Practical Workflows & Hands-On " + topic, "Step-by-step implementation, standard patterns, and practical execution workflows in " + topic, 2));
+            list.add(createModule("Module 4: Data Flow, Input Handling & State in " + topic, "Handling inputs defensively, validating data, and managing state transformations in " + topic, 3));
+            list.add(createModule("Module 5: Modular Design & Architecture in " + topic, "Separation of concerns, modular design, interfaces, and clean architecture for " + topic, 4));
+            list.add(createModule("Module 6: Essential Tools, Libraries & " + topic + " Ecosystem", "Ecosystem tooling, dependencies, package management, and utilities for " + topic, 5));
+            list.add(createModule("Module 7: Error Handling, Debugging & Testing in " + topic, "Exception handling, edge cases, logging strategies, and testing in " + topic, 6));
+            list.add(createModule("Module 8: Advanced Techniques & Internals of " + topic, "Deep dive into performance, scalability, concurrency, and advanced paradigms in " + topic, 7));
+            list.add(createModule("Module 9: Optimization, Security & Best Practices in " + topic, "Performance tuning, resource management, security, and industry standards for " + topic, 8));
+            list.add(createModule("Module 10: Production Deployment & " + topic + " Capstone", "End-to-end implementation, automated testing, deployment, and monitoring for " + topic, 9));
         }
 
         return list;
@@ -95,8 +214,92 @@ public class TeachingContentService {
     }
 
     public List<ModuleSubPartDTO> generateDetailedTeachingSubParts(Module module, String topicName) {
+        if (module.getId() != null) {
+            List<ModuleSubPartDTO> cached = subPartsCache.get(module.getId());
+            if (cached != null && !cached.isEmpty()) {
+                return new ArrayList<>(cached);
+            }
+        }
+
         String mTitle = module.getTitle();
+        String mDesc = module.getDescription() != null ? module.getDescription() : mTitle;
         String context = (topicName != null && !topicName.isBlank()) ? topicName : mTitle;
+
+        try {
+            String prompt = """
+                    You are an expert computer science educator and senior engineer. Create 3 progressive, in-depth study sections for this module:
+                    Subject / Track: "%s"
+                    Module Title: "%s"
+                    Module Focus: "%s"
+
+                    REQUIREMENTS:
+                    - Generate exactly 3 subParts with levels: "BASIC", "INTERMEDIATE", and "ADVANCED".
+                    - Each section MUST be strictly specific to "%s" and "%s" (never generic placeholder text).
+                    - Titles should follow:
+                      1. "Part 1: <Specific Foundational Concept of this module>" (level: "BASIC")
+                      2. "Part 2: <Specific Core Mechanics & Implementation of this module>" (level: "INTERMEDIATE")
+                      3. "Part 3: <Specific Optimization, Edge Cases & Production Mastery of this module>" (level: "ADVANCED")
+                    - "contentBody": Rich, structured Markdown using ### and #### headings, bullet lists (- ), numbered steps (1. ), **bold**, and inline code. Include a concrete real-world analogy in Part 1, step-by-step mechanics in Part 2, and production trade-offs/pitfalls in Part 3.
+                    - "codeSnippet": Clean, runnable, well-commented code example in the native language/tooling of "%s" (e.g., Python/scikit-learn/PyTorch for ML/Python, SQL for DBMS, JavaScript/JSX for React, Dockerfile/YAML for Docker/Kubernetes, Java for Spring, etc.).
+                    - "keyTakeaways": 1-2 crisp sentences summarizing what the learner should retain.
+                    - "pitfalls": 1-2 sentences describing a concrete mistake or anti-pattern specific to this topic.
+
+                    Return ONLY valid raw JSON matching this schema:
+                    {
+                      "subParts": [
+                        {
+                          "title": "Part 1: ...",
+                          "level": "BASIC",
+                          "contentBody": "...",
+                          "keyTakeaways": "...",
+                          "codeSnippet": "...",
+                          "pitfalls": "..."
+                        }
+                      ]
+                    }
+                    """.formatted(context, mTitle, mDesc, context, mTitle, context);
+
+            AiModuleLessonSuggestion suggestion = geminiClientService.generateEntity(prompt, AiModuleLessonSuggestion.class);
+            if (suggestion != null && suggestion.subParts() != null && suggestion.subParts().size() >= 3) {
+                List<String> defaultLevels = List.of("BASIC", "INTERMEDIATE", "ADVANCED");
+                List<ModuleSubPartDTO> generated = new ArrayList<>();
+                for (int i = 0; i < 3; i++) {
+                    AiSubPart sp = suggestion.subParts().get(i);
+                    String level = (sp.level() != null && !sp.level().isBlank())
+                            ? sp.level().trim().toUpperCase()
+                            : defaultLevels.get(i);
+                    String title = (sp.title() != null && !sp.title().isBlank())
+                            ? sp.title().trim()
+                            : "Part " + (i + 1) + ": " + mTitle;
+                    String body = (sp.contentBody() != null && !sp.contentBody().isBlank())
+                            ? sp.contentBody().trim()
+                            : "### " + title + "\n\n" + mDesc;
+                    String takeaways = (sp.keyTakeaways() != null && !sp.keyTakeaways().isBlank())
+                            ? sp.keyTakeaways().trim()
+                            : "Master the core principles of " + title + ".";
+                    String code = (sp.codeSnippet() != null && !sp.codeSnippet().isBlank())
+                            ? sp.codeSnippet().trim()
+                            : "// Example for " + title;
+                    String pitfalls = (sp.pitfalls() != null && !sp.pitfalls().isBlank())
+                            ? sp.pitfalls().trim()
+                            : "Avoid skipping validation and edge-case checks in " + title + ".";
+
+                    generated.add(new ModuleSubPartDTO((long) (i + 1), title, level, body, takeaways, code, pitfalls, false));
+                }
+                if (module.getId() != null) {
+                    subPartsCache.put(module.getId(), List.copyOf(generated));
+                }
+                return generated;
+            }
+        } catch (Exception e) {
+            log.warn("AI module lesson generation failed for '{}', using structured fallback: {}", mTitle, e.getMessage());
+        }
+
+        return buildFallbackTeachingSubParts(module, context);
+    }
+
+    private List<ModuleSubPartDTO> buildFallbackTeachingSubParts(Module module, String context) {
+        String mTitle = module.getTitle();
         String lowerContext = context.toLowerCase() + " " + mTitle.toLowerCase();
 
         List<ModuleSubPartDTO> list = new ArrayList<>();
@@ -109,7 +312,7 @@ public class TeachingContentService {
             list.add(buildJavaBasicPart(module));
             list.add(buildJavaIntermediatePart(module));
             list.add(buildJavaAdvancedPart(module));
-        } else if (lowerContext.contains("python")) {
+        } else if (lowerContext.contains("python") || lowerContext.contains("machine learning") || lowerContext.contains("deep learning") || lowerContext.contains("data science") || lowerContext.matches(".*\\bml\\b.*")) {
             list.add(buildPythonBasicPart(module));
             list.add(buildPythonIntermediatePart(module));
             list.add(buildPythonAdvancedPart(module));
@@ -487,11 +690,20 @@ public class TeachingContentService {
     // ==========================================
     // GENERAL TOPIC TAILORED TEACHING CONTENT
     // ==========================================
+    private String cleanModuleTopic(Module module) {
+        String mTitle = module.getTitle() != null ? module.getTitle() : "Core Concepts";
+        return mTitle.replaceFirst("(?i)^Module\\s+\\d+:\\s*", "").trim();
+    }
+
     private ModuleSubPartDTO buildGeneralBasicPart(Module module, String topic) {
-        String title = "Part 1: Core Fundamentals & Concept Basics";
+        String shortTitle = cleanModuleTopic(module);
+        String desc = module.getDescription() != null && !module.getDescription().isBlank()
+                ? module.getDescription()
+                : shortTitle;
+        String title = "Part 1: Foundations of " + shortTitle;
         String content = """
                 ### 1. What is this Topic & Why Do We Need It?
-                Mastering **%s** requires establishing a clear foundational mental model of why it exists and what problems it solves in modern technology.
+                Mastering **%s** (%s) requires establishing a clear foundational mental model of why it exists and what problems it solves in modern technology.
                 
                 #### Core Problem Solved:
                 - Provides structured, predictable abstractions instead of ad-hoc, error-prone manual workflows.
@@ -505,7 +717,7 @@ public class TeachingContentService {
                 - **Invariants**: Rules that must always hold true for data to remain valid.
                 - **Separation of Concerns**: Keeping logic isolated from presentation and persistence.
                 - **Deterministic Output**: Ensuring the same valid inputs always yield predictable outcomes.
-                """.formatted(module.getTitle());
+                """.formatted(shortTitle, desc);
 
         String code = """
                 // 1. Foundational Example: Demonstrating core mechanics of %s
@@ -526,7 +738,8 @@ public class TeachingContentService {
     }
 
     private ModuleSubPartDTO buildGeneralIntermediatePart(Module module, String topic) {
-        String title = "Part 2: In-Depth Technical Mechanics & Practical Implementation";
+        String shortTitle = cleanModuleTopic(module);
+        String title = "Part 2: Mechanics & Implementation of " + shortTitle;
         String content = """
                 ### 1. Practical Architecture & Implementation Guide
                 Now that the foundational rules are clear, let us examine how **%s** operates under the hood in practical applications.
@@ -560,7 +773,8 @@ public class TeachingContentService {
     }
 
     private ModuleSubPartDTO buildGeneralAdvancedPart(Module module, String topic) {
-        String title = "Part 3: Advanced Optimization, Edge Cases & Production Pitfalls";
+        String shortTitle = cleanModuleTopic(module);
+        String title = "Part 3: Optimization, Edge Cases & Scaling in " + shortTitle;
         String content = """
                 ### 1. Production Scalability, Edge Cases & Resiliency
                 In enterprise and high-throughput environments, standard implementations of **%s** encounter bottlenecks around latency, concurrency, and resource constraints.
