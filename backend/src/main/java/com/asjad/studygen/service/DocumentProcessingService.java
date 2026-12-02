@@ -10,6 +10,16 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.pdfbox.Loader;
+import org.apache.pdfbox.pdmodel.PDDocument;
+import org.apache.pdfbox.text.PDFTextStripper;
+import org.w3c.dom.Document;
+import org.w3c.dom.NodeList;
+import javax.xml.XMLConstants;
+import javax.xml.parsers.DocumentBuilderFactory;
+import java.io.InputStream;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.multipart.MultipartFile;
@@ -49,7 +59,8 @@ public class DocumentProcessingService {
             throw new IllegalArgumentException("File size exceeds 25MB limit. Please upload a smaller file.");
         }
 
-        String filename = file.getOriginalFilename() != null ? file.getOriginalFilename() : "document.txt";
+        String rawFilename = file.getOriginalFilename() != null ? file.getOriginalFilename() : "document.txt";
+        String filename = sanitizeFilename(rawFilename);
         String ext = getFileExtension(filename);
         if (!ALLOWED_EXTENSIONS.contains(ext)) {
             throw new IllegalArgumentException("Unsupported file format: ." + ext + ". Accepted formats: PDF, DOCX, TXT, MD.");
@@ -58,11 +69,9 @@ public class DocumentProcessingService {
         String contentType = file.getContentType() != null ? file.getContentType() : "text/plain";
         long size = file.getSize();
 
-        String content;
-        try (BufferedReader reader = new BufferedReader(new InputStreamReader(file.getInputStream(), StandardCharsets.UTF_8))) {
-            content = reader.lines().collect(Collectors.joining("\n"));
-        } catch (Exception e) {
-            content = "File content could not be read: " + e.getMessage();
+        String content = sanitizeForPostgres(extractTextFromFile(file, ext, filename));
+        if (content.isBlank()) {
+            content = "Uploaded document: " + filename;
         }
 
         UploadedDocument document = new UploadedDocument(user, filename, contentType, size);
@@ -120,7 +129,7 @@ public class DocumentProcessingService {
             }
 
             // Strip HTML tags for clean text content
-            textContent = response.body().replaceAll("<[^>]*>", " ").replaceAll("\\s+", " ").trim();
+            textContent = sanitizeForPostgres(response.body().replaceAll("<[^>]*>", " ").replaceAll("\\s+", " ").trim());
             if (textContent.isBlank()) {
                 textContent = "Imported content from " + urlString;
             }
@@ -311,6 +320,109 @@ public class DocumentProcessingService {
                 doc.getNotesMarkdown(),
                 usedIn
         );
+    }
+
+    private String extractTextFromFile(MultipartFile file, String ext, String filename) {
+        try {
+            return switch (ext) {
+                case "pdf" -> extractPdfText(file, filename);
+                case "docx" -> extractDocxText(file, filename);
+                default -> {
+                    try (BufferedReader reader = new BufferedReader(
+                            new InputStreamReader(file.getInputStream(), StandardCharsets.UTF_8))) {
+                        yield reader.lines().collect(Collectors.joining("\n"));
+                    }
+                }
+            };
+        } catch (Exception e) {
+            log.warn("Text extraction failed for {} (.{}): {}", filename, ext, e.getMessage());
+            return "File uploaded: " + filename + " (content could not be extracted: " + e.getMessage() + ")";
+        }
+    }
+
+    private String extractPdfText(MultipartFile file, String filename) {
+        try (PDDocument pdf = Loader.loadPDF(file.getBytes())) {
+            PDFTextStripper stripper = new PDFTextStripper();
+            String extracted = stripper.getText(pdf);
+            if (extracted != null && !extracted.isBlank()) {
+                return extracted;
+            }
+            return "PDF document uploaded: " + filename + " (no selectable text layer found).";
+        } catch (Exception e) {
+            log.warn("PDF text extraction failed for {}: {}", filename, e.getMessage());
+            return "PDF document uploaded: " + filename + " (text extraction unavailable).";
+        }
+    }
+
+    private String extractDocxText(MultipartFile file, String filename) {
+        try (InputStream is = file.getInputStream();
+             ZipInputStream zis = new ZipInputStream(is)) {
+            ZipEntry entry;
+            while ((entry = zis.getNextEntry()) != null) {
+                if ("word/document.xml".equals(entry.getName())) {
+                    DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
+                    factory.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true);
+                    factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+                    factory.setNamespaceAware(true);
+
+                    Document xmlDoc = factory.newDocumentBuilder().parse(zis);
+                    NodeList paragraphs = xmlDoc.getElementsByTagNameNS("*", "p");
+                    StringBuilder sb = new StringBuilder();
+                    for (int i = 0; i < paragraphs.getLength(); i++) {
+                        String line = paragraphs.item(i).getTextContent();
+                        if (line != null && !line.isBlank()) {
+                            if (!sb.isEmpty()) sb.append('\n');
+                            sb.append(line.trim());
+                        }
+                    }
+                    String extracted = sb.toString();
+                    return extracted.isBlank()
+                            ? "DOCX document uploaded: " + filename + " (empty text content)."
+                            : extracted;
+                }
+            }
+        } catch (Exception e) {
+            log.warn("DOCX text extraction failed for {}: {}", filename, e.getMessage());
+        }
+        return "DOCX document uploaded: " + filename + " (text extraction unavailable).";
+    }
+
+    /**
+     * Strips NUL bytes (\u0000), control characters (except tab/newline/CR),
+     * and unpaired UTF-16 surrogates so PostgreSQL UTF-8 TEXT inserts never fail.
+     */
+    private String sanitizeForPostgres(String raw) {
+        if (raw == null || raw.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder(raw.length());
+        int len = raw.length();
+        for (int i = 0; i < len; i++) {
+            char ch = raw.charAt(i);
+            if (ch == '\u0000') {
+                continue;
+            }
+            if (ch < 0x20 && ch != '\t' && ch != '\n' && ch != '\r') {
+                continue;
+            }
+            if (Character.isHighSurrogate(ch)) {
+                if (i + 1 < len && Character.isLowSurrogate(raw.charAt(i + 1))) {
+                    sb.append(ch).append(raw.charAt(++i));
+                }
+                continue;
+            }
+            if (Character.isLowSurrogate(ch)) {
+                continue;
+            }
+            sb.append(ch);
+        }
+        return sb.toString().trim();
+    }
+
+    private String sanitizeFilename(String filename) {
+        String cleaned = sanitizeForPostgres(filename).replaceAll("[\\r\\n\\t]", "_");
+        if (cleaned.isBlank()) {
+            return "document.txt";
+        }
+        return cleaned.length() > 255 ? cleaned.substring(0, 255) : cleaned;
     }
 
     private String getFileExtension(String filename) {

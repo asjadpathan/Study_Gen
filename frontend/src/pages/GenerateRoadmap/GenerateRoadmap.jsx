@@ -171,14 +171,18 @@ const GenerateRoadmap = () => {
         ),
       }));
       addToast(`Document "${file.name}" uploaded successfully`, 'success');
-    } catch {
+    } catch (err) {
       setFormData((prev) => ({
         ...prev,
         fileUploads: prev.fileUploads.map((f) =>
           f.id === fileItem.id ? { ...f, status: 'FAILED' } : f
         ),
       }));
-      addToast(`Failed to upload "${file.name}"`, 'error');
+      const errMsg = err?.response?.data?.message;
+      addToast(
+        errMsg ? `Failed to upload "${file.name}": ${errMsg}` : `Failed to upload "${file.name}"`,
+        'error'
+      );
     }
   };
 

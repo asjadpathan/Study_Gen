@@ -81,13 +81,18 @@ public class RoadmapService {
     private List<com.asjad.studygen.entity.Concept> generateTeachingSubPartsForModule(Module module, String topic) {
         List<com.asjad.studygen.entity.Concept> list = new ArrayList<>();
         String mTitle = module.getTitle();
+        String cleanTitle = mTitle != null ? mTitle.replaceFirst("(?i)^Module\\s+\\d+:\\s*", "").trim() : topic;
+        String desc = module.getDescription() != null && !module.getDescription().isBlank()
+                ? module.getDescription()
+                : cleanTitle;
         int seq = module.getSequenceOrder() + 1;
 
         list.add(new com.asjad.studygen.entity.Concept(
                 module,
                 "Part " + seq + ".1: Core Concepts & Architectural Theory",
-                "### In-Depth Conceptual Breakdown: " + mTitle + "\n\n" +
-                "Understanding " + mTitle + " in " + topic + " requires building a deterministic mental model of how components interact at runtime.\n\n" +
+                "### Core Principles: " + cleanTitle + "\n\n" +
+                "**Focus:** " + desc + "\n\n" +
+                "Mastering **" + cleanTitle + "** (" + topic + ") requires understanding how its core components interact at runtime.\n\n" +
                 "#### Fundamental Mechanics:\n" +
                 "- **Deterministic State Transitions**: Ensuring that operations produce predictable, repeatable outcomes without hidden side effects.\n" +
                 "- **Separation of Concerns**: Keeping business logic strictly decoupled from transport, serialization, and storage layers.\n" +

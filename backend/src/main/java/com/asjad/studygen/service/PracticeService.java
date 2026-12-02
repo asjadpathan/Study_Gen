@@ -45,9 +45,12 @@ public class PracticeService {
             ));
         } else {
             for (Concept c : concepts) {
+                String front = isChapterOrPartTitle(c.getTitle())
+                        ? buildFlashcardQuestion(module, c)
+                        : c.getTitle();
                 flashcards.add(new FlashcardDTO(
                         c.getId(),
-                        c.getTitle(),
+                        front,
                         c.getContentBody(),
                         c.getSimplifiedRemediationBody()
                 ));
@@ -121,7 +124,7 @@ public class PracticeService {
                                 module.getTitle(),
                                 roadmap.getId(),
                                 roadmap.getTitle(),
-                                concept.getTitle(),
+                                buildFlashcardQuestion(module, concept),
                                 concept.getContentBody(),
                                 concept.getSimplifiedRemediationBody() != null && !concept.getSimplifiedRemediationBody().isBlank()
                                         ? concept.getSimplifiedRemediationBody()
@@ -241,5 +244,68 @@ public class PracticeService {
     public int getDueCountForUser(User user) {
         List<UserConceptReview> dueList = reviewRepository.findByUserIdAndNextReviewDateLessThanEqual(user.getId(), LocalDate.now());
         return dueList != null ? dueList.size() : 0;
+    }
+
+    boolean isChapterOrPartTitle(String title) {
+        if (title == null) return false;
+        String t = title.trim();
+        return t.matches("(?i)^Part\\s+\\d+(\\.\\d+)?:.*")
+                || t.matches("(?i)^Module\\s+\\d+:.*")
+                || t.endsWith("- Core Principles");
+    }
+
+    String buildFlashcardQuestion(Module module, Concept concept) {
+        String rawTitle = concept != null && concept.getTitle() != null ? concept.getTitle().trim() : "";
+        if (rawTitle.endsWith("?")) {
+            return rawTitle;
+        }
+
+        String rawModuleTitle = module != null && module.getTitle() != null ? module.getTitle().trim() : "this topic";
+        String cleanModule = rawModuleTitle.replaceFirst("(?i)^Module\\s+\\d+:\\s*", "").trim();
+        String moduleDesc = module != null && module.getDescription() != null ? module.getDescription().trim() : "";
+        String cleanConcept = rawTitle
+                .replaceFirst("(?i)^Part\\s+\\d+(\\.\\d+)?:\\s*", "")
+                .replaceFirst("(?i)^Module\\s+\\d+:\\s*", "")
+                .replaceFirst("(?i)\\s*-\\s*Core Principles$", "")
+                .trim();
+
+        String lowerTitle = rawTitle.toLowerCase();
+        String lowerConcept = cleanConcept.toLowerCase();
+
+        if (lowerConcept.contains("core concepts & architectural theory")
+                || lowerTitle.startsWith("part ") && lowerTitle.contains(".1:")) {
+            return moduleDesc.isBlank()
+                    ? "What are the core principles behind " + cleanModule + ", and what problem does it solve?"
+                    : "In " + cleanModule + ", what are the core principles behind " + moduleDesc + "?";
+        }
+        if (lowerConcept.contains("hands-on code patterns")
+                || lowerTitle.startsWith("part ") && lowerTitle.contains(".2:")) {
+            return "How do you implement " + cleanModule + " in practice, and what key patterns or steps are involved?";
+        }
+        if (lowerConcept.contains("production pitfalls")
+                || lowerTitle.startsWith("part ") && lowerTitle.contains(".3:")) {
+            return "What are the main production pitfalls, edge cases, and optimization strategies for " + cleanModule + "?";
+        }
+
+        if (rawTitle.matches("(?i)^Part\\s+1:.*") || lowerConcept.startsWith("foundations of ")) {
+            String subject = cleanConcept.replaceFirst("(?i)^Foundations of\\s+", "").trim();
+            return "What are the foundational concepts of " + subject + " in " + cleanModule + ", and why do they matter?";
+        }
+        if (rawTitle.matches("(?i)^Part\\s+2:.*") || lowerConcept.startsWith("mechanics & implementation of ")) {
+            String subject = cleanConcept.replaceFirst("(?i)^Mechanics & Implementation of\\s+", "").trim();
+            return "How does " + subject + " work under the hood, and how is it implemented in " + cleanModule + "?";
+        }
+        if (rawTitle.matches("(?i)^Part\\s+3:.*") || lowerConcept.startsWith("optimization, edge cases & scaling in ")) {
+            String subject = cleanConcept.replaceFirst("(?i)^Optimization, Edge Cases & Scaling in\\s+", "").trim();
+            return "What optimization techniques, edge cases, and scaling trade-offs apply to " + subject + "?";
+        }
+
+        if (cleanConcept.isBlank() || cleanConcept.equalsIgnoreCase(cleanModule)) {
+            return moduleDesc.isBlank()
+                    ? "What are the key concepts and practical applications of " + cleanModule + "?"
+                    : "Explain " + cleanModule + ": how do " + moduleDesc + " work together?";
+        }
+
+        return "What is " + cleanConcept + " in " + cleanModule + ", and how is it applied in practice?";
     }
 }

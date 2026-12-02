@@ -10,4 +10,5 @@ public interface ModuleRepository extends JpaRepository<Module, Long> {
     Optional<Module> findByRoadmapIdAndSequenceOrder(Long roadmapId, int sequenceOrder);
     long countByRoadmapUserIdAndCompletedTrue(Long userId);
     List<Module> findByRoadmapUserIdAndCompletedTrue(Long userId);
+    List<Module> findByRoadmapUserId(Long userId);
 }

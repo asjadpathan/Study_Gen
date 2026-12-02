@@ -105,7 +105,7 @@ export default function Career() {
           setGeneralError(errorMsg);
         }
       } else {
-        setGeneralError('Analysis could not be completed. Please verify your input and try again.');
+        setGeneralError(err.response?.data?.error || err.response?.data?.message || 'Analysis could not be completed. Please verify your input and try again.');
       }
     } finally {
       setLoading(false);
@@ -223,14 +223,14 @@ export default function Career() {
                   <button
                     type="button"
                     className={`${styles.modeBtn} ${inputType === 'text' ? styles.modeBtnActive : ''}`}
-                    onClick={() => setInputType('text')}
+                    onClick={() => { setInputType('text'); setUrlError(null); setGeneralError(null); }}
                   >
                     📝 Paste Job Description
                   </button>
                   <button
                     type="button"
                     className={`${styles.modeBtn} ${inputType === 'url' ? styles.modeBtnActive : ''}`}
-                    onClick={() => setInputType('url')}
+                    onClick={() => { setInputType('url'); setUrlError(null); setGeneralError(null); }}
                   >
                     🔗 Import from Job URL
                   </button>
@@ -400,8 +400,8 @@ export default function Career() {
                   <div className={styles.responsibilitiesSection}>
                     <h4 className={styles.respHeading}>Key Responsibilities</h4>
                     <ul className={styles.respList}>
-                      {(currentResult.responsibilities || []).slice(0, 6).map((resp) => (
-                        <li key={resp} className={styles.respItem}>
+                      {(currentResult.responsibilities || []).slice(0, 6).map((resp, idx) => (
+                        <li key={`${idx}-${resp}`} className={styles.respItem}>
                           <span className={styles.respBullet}>•</span>
                           <span>{resp}</span>
                         </li>
@@ -438,7 +438,7 @@ export default function Career() {
                       <circle
                         cx="70"
                         cy="70"
-                        r={radius}
+                        r={GAUGE_RADIUS}
                         fill="transparent"
                         stroke="#f1f5f9"
                         strokeWidth="14"
@@ -447,11 +447,11 @@ export default function Career() {
                       <circle
                         cx="70"
                         cy="70"
-                        r={radius}
+                        r={GAUGE_RADIUS}
                         fill="transparent"
                         stroke={getGaugeColor(matchPercent)}
                         strokeWidth="14"
-                        strokeDasharray={circumference}
+                        strokeDasharray={GAUGE_CIRCUMFERENCE}
                         strokeDashoffset={strokeDashoffset}
                         strokeLinecap="round"
                         transform="rotate(-90 70 70)"

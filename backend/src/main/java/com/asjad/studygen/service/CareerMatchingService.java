@@ -13,7 +13,6 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -35,7 +34,7 @@ public class CareerMatchingService {
     private final JobPostingRepository jobPostingRepository;
     private final UserJobMatchRepository userJobMatchRepository;
     private final ModuleRepository moduleRepository;
-    private final ChatClient.Builder chatClientBuilder;
+    private final GeminiClientService geminiClientService;
     private final PromptRegistry promptRegistry;
     private final ObjectMapper objectMapper = new ObjectMapper();
 
@@ -142,12 +141,14 @@ public class CareerMatchingService {
         // 3. Extract required skills
         List<String> requiredSkills = extractRequiredSkills(request, description, resolvedTitle);
 
+        resolvedTitle = truncate(resolvedTitle, 255);
+        resolvedCompany = truncate(resolvedCompany, 255);
+        String resolvedUrl = truncate(request.url(), 1024);
+
         // 4. Retrieve user completed and in-progress modules
-        List<Module> completedModules = moduleRepository.findByRoadmapUserIdAndCompletedTrue(user.getId());
-        List<Module> allUserModules = moduleRepository.findAll(); // check roadmaps for user
-        List<Module> userAllModules = allUserModules.stream()
-                .filter(m -> m.getRoadmap() != null && m.getRoadmap().getUser() != null
-                        && m.getRoadmap().getUser().getId().equals(user.getId()))
+        List<Module> userAllModules = moduleRepository.findByRoadmapUserId(user.getId());
+        List<Module> completedModules = userAllModules.stream()
+                .filter(Module::isCompleted)
                 .toList();
 
         // Build skill analysis
@@ -247,7 +248,7 @@ public class CareerMatchingService {
                 .suggestedModulesJson(toJson(suggestedModules))
                 .actionableAdvice(advice)
                 .jobDescription(description)
-                .sourceUrl(request.url())
+                .sourceUrl(resolvedUrl)
                 .build();
         UserJobMatch savedUserMatch = userJobMatchRepository.save(userMatch);
 
@@ -267,7 +268,7 @@ public class CareerMatchingService {
                 suggestedModules,
                 completedModules.size(),
                 description,
-                request.url(),
+                resolvedUrl,
                 nowFormatted
         );
     }
@@ -381,15 +382,23 @@ public class CareerMatchingService {
                 throw new IllegalArgumentException("Failed to fetch job URL: HTTP " + resp.statusCode() + " (" + resp.uri() + ").");
             }
 
-            // Clean html
+            // Clean HTML while preserving line breaks around block elements so title and bullets stay intact
             String raw = resp.body();
-            String cleaned = raw.replaceAll("<script[^>]*>[\\s\\S]*?</script>", " ")
-                    .replaceAll("<style[^>]*>[\\s\\S]*?</style>", " ")
+            String pageTitle = extractHtmlTitle(raw);
+            String cleaned = raw.replaceAll("(?is)<script[^>]*>.*?</script>", " ")
+                    .replaceAll("(?is)<style[^>]*>.*?</style>", " ")
+                    .replaceAll("(?i)<(?:br|/p|/div|/li|/h[1-6]|/tr)[^>]*>", "\n")
                     .replaceAll("<[^>]*>", " ")
                     .replaceAll("&nbsp;", " ")
                     .replaceAll("&amp;", "&")
-                    .replaceAll("\\s+", " ")
+                    .replaceAll("&lt;", "<")
+                    .replaceAll("&gt;", ">")
+                    .replaceAll("[ \\t\\f\\r\\x0B]+", " ")
+                    .replaceAll(" *\n+ *", "\n")
                     .trim();
+            if (pageTitle != null && !pageTitle.isBlank() && !cleaned.startsWith(pageTitle)) {
+                cleaned = pageTitle + "\n" + cleaned;
+            }
 
             if (cleaned.length() < 50) {
                 throw new IllegalArgumentException("The URL was fetched successfully but contained insufficient job posting content.");
@@ -404,9 +413,60 @@ public class CareerMatchingService {
     }
 
     private boolean isModuleMatch(Module m, String skillLower) {
-        if (m.getTitle() != null && m.getTitle().toLowerCase().contains(skillLower)) return true;
-        if (m.getDescription() != null && m.getDescription().toLowerCase().contains(skillLower)) return true;
+        if (containsSkill(m.getTitle(), skillLower)) return true;
+        if (containsSkill(m.getDescription(), skillLower)) return true;
+        if (m.getRoadmap() != null && containsSkill(m.getRoadmap().getTitle(), skillLower)) return true;
         return false;
+    }
+
+    private boolean containsSkill(String text, String skillLower) {
+        if (text == null || text.isBlank() || skillLower == null || skillLower.isBlank()) {
+            return false;
+        }
+        String lowerText = text.toLowerCase();
+        String normalizedSkill = skillLower.trim();
+
+        // Handle common plural/suffix aliases (e.g., "rest apis" -> "rest api", "microservices" -> "microservice")
+        List<String> candidates = new ArrayList<>();
+        candidates.add(normalizedSkill);
+        if (normalizedSkill.endsWith("s") && normalizedSkill.length() > 4) {
+            candidates.add(normalizedSkill.substring(0, normalizedSkill.length() - 1));
+        }
+        if (normalizedSkill.equals("rest apis") || normalizedSkill.equals("rest api")) {
+            candidates.add("restful");
+        }
+        if (normalizedSkill.equals("ci/cd")) {
+            candidates.add("ci cd");
+        }
+
+        for (String candidate : candidates) {
+            String escaped = Pattern.quote(candidate);
+            String regex = "(?<![a-z0-9])" + escaped + "(?![a-z0-9])";
+            if (Pattern.compile(regex).matcher(lowerText).find()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private String extractHtmlTitle(String html) {
+        if (html == null) return null;
+        Matcher m = Pattern.compile("(?is)<title[^>]*>(.*?)</title>").matcher(html);
+        if (m.find()) {
+            String title = m.group(1).replaceAll("<[^>]*>", " ").replaceAll("\\s+", " ").trim();
+            // Strip common job-board suffixes like " | Greenhouse" or " - Lever"
+            int pipeIdx = title.indexOf(" | ");
+            if (pipeIdx > 4) title = title.substring(0, pipeIdx).trim();
+            if (title.length() > 5 && title.length() < 80) {
+                return title;
+            }
+        }
+        return null;
+    }
+
+    private String truncate(String value, int maxLength) {
+        if (value == null) return null;
+        return value.length() <= maxLength ? value : value.substring(0, maxLength);
     }
 
     private String detectSeniority(String title, String desc) {
@@ -541,62 +601,66 @@ public class CareerMatchingService {
         }
 
         try {
-            ChatClient chatClient = chatClientBuilder.build();
             String prompt = promptRegistry.careerExtractSkills(title, description);
-
-            String response = chatClient.prompt(prompt).call().content();
-            if (response != null) {
-                String cleanJson = response.trim();
-                if (cleanJson.startsWith("```")) {
-                    cleanJson = cleanJson.replaceAll("^```[a-zA-Z]*\\s*", "").replaceAll("```$", "").trim();
-                }
+            String response = geminiClientService.generateContent(prompt);
+            if (response != null && !response.isBlank()) {
+                String cleanJson = extractJsonArray(response);
                 List<String> parsed = objectMapper.readValue(cleanJson, new TypeReference<List<String>>() {});
                 if (parsed != null && !parsed.isEmpty()) {
-                    return parsed;
+                    return parsed.stream()
+                            .filter(Objects::nonNull)
+                            .map(String::trim)
+                            .filter(sk -> !sk.isBlank())
+                            .distinct()
+                            .limit(8)
+                            .toList();
                 }
             }
         } catch (Exception e) {
             log.warn("AI skill extraction fallback triggered: {}", e.getMessage());
         }
 
-        // Common skill heuristics
+        // Common skill heuristics (boundary-aware)
         List<String> commonSkills = List.of(
-                "Java", "Python", "JavaScript", "TypeScript", "React", "Node",
-                "Spring Boot", "Docker", "Kubernetes", "AWS", "SQL", "MySQL",
-                "PostgreSQL", "Git", "REST APIs", "CI/CD", "Linux", "MongoDB",
-                "System Design", "Microservices"
+                "Java", "Python", "JavaScript", "TypeScript", "React", "Next.js", "Node.js",
+                "Spring Boot", "FastAPI", "Django", "Docker", "Kubernetes", "AWS", "Azure", "GCP",
+                "SQL", "MySQL", "PostgreSQL", "MongoDB", "Redis", "Kafka", "Git",
+                "REST APIs", "GraphQL", "CI/CD", "Terraform", "Linux", "System Design",
+                "Microservices", "Machine Learning", "Deep Learning", "PyTorch", "TensorFlow",
+                "Scikit-learn", "Pandas", "NumPy", "LLM", "RAG", "Go", "Rust", "C++"
         );
-        String descLower = description.toLowerCase();
         List<String> found = new ArrayList<>();
         for (String skill : commonSkills) {
-            if (descLower.contains(skill.toLowerCase())) {
+            if (containsSkill(description, skill.toLowerCase())) {
                 found.add(skill);
+                if (found.size() >= 8) break;
             }
         }
         return found.isEmpty() ? List.of("Software Engineering", "Problem Solving", "Version Control") : found;
     }
 
+    private String extractJsonArray(String raw) {
+        String cleaned = raw.trim();
+        if (cleaned.startsWith("```")) {
+            cleaned = cleaned.replaceAll("^```[a-zA-Z]*\\s*", "").replaceAll("```$", "").trim();
+        }
+        int start = cleaned.indexOf('[');
+        int end = cleaned.lastIndexOf(']');
+        if (start != -1 && end > start) {
+            return cleaned.substring(start, end + 1);
+        }
+        return cleaned;
+    }
+
     private JobMatchResponse evaluateUserAgainstSkills(User user, Long jobId, String title, String company, List<String> requiredSkills) {
         List<Module> completedModules = moduleRepository.findByRoadmapUserIdAndCompletedTrue(user.getId());
-        Set<String> masteredSkills = new HashSet<>();
-        for (Module m : completedModules) {
-            masteredSkills.add(m.getTitle().toLowerCase().trim());
-            if (m.getDescription() != null) {
-                for (String word : m.getDescription().split("[,;\\s]+")) {
-                    if (word.length() > 2) {
-                        masteredSkills.add(word.toLowerCase().trim());
-                    }
-                }
-            }
-        }
 
         List<String> matched = new ArrayList<>();
         List<String> missing = new ArrayList<>();
 
         for (String skill : requiredSkills) {
             String skillLower = skill.toLowerCase().trim();
-            boolean isMatched = masteredSkills.stream().anyMatch(ms ->
-                    ms.contains(skillLower) || skillLower.contains(ms));
+            boolean isMatched = completedModules.stream().anyMatch(m -> isModuleMatch(m, skillLower));
 
             if (isMatched) {
                 matched.add(skill);

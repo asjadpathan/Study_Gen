@@ -3,6 +3,7 @@ import { useNavigate, useSearchParams } from 'react-router-dom';
 import Button from '../../components/Button';
 import axiosInstance from '../../services/axiosInstance';
 import { useAuth } from '../../context/AuthContext';
+import { renderSanitizedMarkdown } from '../../utils/markdown';
 import styles from './PracticeSession.module.css';
 
 const RATINGS = [
@@ -410,20 +411,12 @@ const PracticeSession = () => {
                   <strong>Q:</strong> {currentCard.front}
                 </div>
 
-                <div className={styles.backMarkdown}>
-                  {(currentCard.back || 'No explanation provided.').split('\n\n').map((para, pIdx) => {
-                    if (para.startsWith('- ') || para.startsWith('* ')) {
-                      return (
-                        <ul key={pIdx} className={styles.backList}>
-                          {para.split('\n').map((item, iIdx) => (
-                            <li key={iIdx}>{item.replace(/^[-*]\s+/, '')}</li>
-                          ))}
-                        </ul>
-                      );
-                    }
-                    return <p key={pIdx}>{para}</p>;
-                  })}
-                </div>
+                <div
+                  className={styles.backMarkdown}
+                  dangerouslySetInnerHTML={{
+                    __html: renderSanitizedMarkdown(currentCard.back || 'No explanation provided.')
+                  }}
+                />
 
                 {currentCard.hint && (
                   <div className={styles.analogyReminder}>
